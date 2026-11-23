@@ -18,9 +18,10 @@
 //        free result is a valid KL cut ("piece").
 // Step 1b (unions): every KL cut is a union of pieces, so pieces are combined
 //        by a branch-and-bound search on the size, keeping the maximum ones.
-// Step 2: for every maximum (S, U) and every admissible V, the flexibility is
-//        computed with a SAT solver on a miter (Aig_Man_t + CNF).  Random and
-//        counter-example simulation rule out most non-allowed values cheaply,
+// Step 2: the flexibility is computed once per maximum (S, U), for V = Out(S),
+//        with a SAT solver (Glucose) on a miter (Aig_Man_t + CNF); the result
+//        for every other admissible V follows directly (see Emit).  Random and
+//        counter-example simulation rule out most disallowed values cheaply,
 //        so the solver is mostly used to prove allowed values.
 
 #include "base/abc/abc.h"
@@ -29,10 +30,12 @@
 #include "aig/aig/aig.h"
 #include "sat/cnf/cnf.h"
 #include "sat/bsat/satSolver.h"
+#include "sat/glucose2/AbcGlucose2.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -141,7 +144,7 @@ class KlFlexSolver {
   void RecordUnion();
 
   void Emit(const KlMax& mc);
-  void ComputeFlex(const std::vector<int>& V, const std::vector<int>& U);
+  void ComputeFlex(const std::vector<int>& V, const std::vector<int>& U, std::vector<char>& allowed);
 };
 
 // ---------------------------------------------------------------------------
@@ -734,7 +737,8 @@ static inline uint64_t XorShift(uint64_t& s) {
   return s;
 }
 
-void KlFlexSolver::ComputeFlex(const std::vector<int>& V, const std::vector<int>& U) {
+// allowed[u * 2^m + c] = 1 iff c is in A(u) for the root set V.
+void KlFlexSolver::ComputeFlex(const std::vector<int>& V, const std::vector<int>& U, std::vector<char>& allowed) {
   const int n = (int)U.size(), m = (int)V.size();
   const int nU = 1 << n, nC = 1 << m;
   std::vector<int> rootIdx(nObjs_, -1);
@@ -822,109 +826,168 @@ void KlFlexSolver::ComputeFlex(const std::vector<int>& V, const std::vector<int>
     simulate(piWords, W, W * 64);
   }
 
-  // ---- miter: copy C, copy C' with roots replaced by new PIs ----
-  Aig_Man_t* p = Aig_ManStart(2 * nObjs_ + 100);
-  std::vector<Aig_Obj_t*> mC(nObjs_, (Aig_Obj_t*)NULL), mP(nObjs_, (Aig_Obj_t*)NULL);
-  mC[constId] = mP[constId] = Aig_ManConst1(p);
-  for (int id : pis_) mC[id] = mP[id] = Aig_ObjCreateCi(p);
-  const int nPis = (int)pis_.size();
-  std::vector<Aig_Obj_t*> pIn(m);
-  for (int j = 0; j < m; ++j) pIn[j] = Aig_ObjCreateCi(p);
-  for (int id : topo_) {
-    mC[id] = Aig_And(p, Aig_NotCond(mC[fin0_[id]], c0_[id]), Aig_NotCond(mC[fin1_[id]], c1_[id]));
-    if (rootIdx[id] >= 0)
-      mP[id] = pIn[rootIdx[id]];
-    else if (!inTfo[id])
-      mP[id] = mC[id];
-    else
-      mP[id] = Aig_And(p, Aig_NotCond(mP[fin0_[id]], c0_[id]), Aig_NotCond(mP[fin1_[id]], c1_[id]));
-  }
-  Aig_Obj_t* mu = Aig_ManConst0(p);
-  for (auto& pr : pos)
-    if (inTfo[pr.first]) mu = Aig_Or(p, mu, Aig_Exor(p, mC[pr.first], mP[pr.first]));
-  Aig_ObjCreateCo(p, mu);
-  for (int j = 0; j < n; ++j) Aig_ObjCreateCo(p, mC[U[j]]);
-  Aig_ManCleanup(p);
-
-  Cnf_Dat_t* pCnf = Cnf_Derive(p, Aig_ManCoNum(p));
-  sat_solver* pSat = (sat_solver*)Cnf_DataWriteIntoSolver(pCnf, 1, 0);
-  const int muVar = pCnf->pVarNums[Aig_ManCo(p, 0)->Id];
-  std::vector<int> uVar(n), pVar(m), xVar(nPis);
-  for (int j = 0; j < n; ++j) uVar[j] = pCnf->pVarNums[Aig_ManCo(p, 1 + j)->Id];
-  for (int j = 0; j < m; ++j) pVar[j] = pCnf->pVarNums[Aig_ManCi(p, nPis + j)->Id];
-  for (int i = 0; i < nPis; ++i) xVar[i] = pCnf->pVarNums[Aig_ManCi(p, i)->Id];
-
-  // simulate the PI assignment of a satisfying model
-  auto learnFromModel = [&]() {
-    std::vector<uint64_t> piWords(nPis);
-    for (int i = 0; i < nPis; ++i) piWords[i] = sat_solver_var_value(pSat, xVar[i]) ? 1ULL : 0ULL;
-    simulate(piWords, 1, 1);
+  // proved[u * nC + c]: c is proved to be in A(u); unprod[u]: no PI assignment
+  // produces u.
+  std::vector<char> proved(nU * nC, 0), unprod(nU, 0);
+  auto pending = [&](int uv, int cv) {
+    return !excl[uv * nC + cv] && !proved[uv * nC + cv] && cv != rootVal[uv];  // (the original value is always allowed)
   };
 
-  std::string line;
-  for (int j = 0; j < m; ++j) line += (j ? " " : "") + std::to_string(V[j]);
-  line += ":";
-  for (int j = 0; j < n; ++j) line += " " + std::to_string(U[j]);
-  line += ":";
+  auto solveBudget = [&](bmcg2_sat_solver* s, std::vector<int>& lits, int nLits, int budget) {
+    bmcg2_sat_solver_set_conflict_budget(s, budget);
+    ++nSatCalls_;
+    return bmcg2_sat_solver_solve(s, &lits[0], nLits);
+  };
 
-  std::vector<int> lits(n + m + 1);
-  for (int uv = 0; uv < nU; ++uv) {
-    std::vector<char> bits(nC, 1);
-    for (int j = 0; j < n; ++j) lits[j] = Abc_Var2Lit(uVar[j], !((uv >> (n - 1 - j)) & 1));
-    bool prod = produced[uv];
-    if (!prod && pSat) {
-      ++nSatCalls_;
-      if (sat_solver_solve(pSat, &lits[0], &lits[0] + n, 0, 0, 0, 0) == l_True) {
-        learnFromModel();
-        prod = true;
-      }
+  // ---- exact miter for whatever simulation left open ----
+  bool needGlobal = false;
+  for (int uv = 0; uv < nU && !needGlobal; ++uv) {
+    if (!produced[uv]) needGlobal = !unprod[uv];
+    else
+      for (int cv = 0; cv < nC && !needGlobal; ++cv) needGlobal = pending(uv, cv);
+  }
+  if (needGlobal) {
+    // copy C, and copy C' with the roots replaced by new PIs
+    Aig_Man_t* p = Aig_ManStart(2 * nObjs_ + 100);
+    std::vector<Aig_Obj_t*> mC(nObjs_, (Aig_Obj_t*)NULL), mP(nObjs_, (Aig_Obj_t*)NULL);
+    mC[constId] = mP[constId] = Aig_ManConst1(p);
+    for (int id : pis_) mC[id] = mP[id] = Aig_ObjCreateCi(p);
+    const int nPis = (int)pis_.size();
+    std::vector<Aig_Obj_t*> pIn(m);
+    for (int j = 0; j < m; ++j) pIn[j] = Aig_ObjCreateCi(p);
+    for (int id : topo_) {
+      mC[id] = Aig_And(p, Aig_NotCond(mC[fin0_[id]], c0_[id]), Aig_NotCond(mC[fin1_[id]], c1_[id]));
+      if (rootIdx[id] >= 0)
+        mP[id] = pIn[rootIdx[id]];
+      else if (!inTfo[id])
+        mP[id] = mC[id];
+      else
+        mP[id] = Aig_And(p, Aig_NotCond(mP[fin0_[id]], c0_[id]), Aig_NotCond(mP[fin1_[id]], c1_[id]));
     }
-    if (prod) {
+    Aig_Obj_t* mu = Aig_ManConst0(p);
+    for (auto& pr : pos)
+      if (inTfo[pr.first]) mu = Aig_Or(p, mu, Aig_Exor(p, mC[pr.first], mP[pr.first]));
+    Aig_ObjCreateCo(p, mu);
+    for (int j = 0; j < n; ++j) Aig_ObjCreateCo(p, mC[U[j]]);
+    Aig_ManCleanup(p);
+
+    Cnf_Dat_t* pCnf = Cnf_Derive(p, Aig_ManCoNum(p));
+    // Glucose: noticeably stronger than the basic solver on the UNSAT queries
+    bmcg2_sat_solver* pSat = bmcg2_sat_solver_start();
+    bmcg2_sat_solver_set_nvars(pSat, pCnf->nVars);
+    for (int i = 0; i < pCnf->nClauses; ++i)
+      bmcg2_sat_solver_addclause(pSat, pCnf->pClauses[i], (int)(pCnf->pClauses[i + 1] - pCnf->pClauses[i]));
+    const int muVar = pCnf->pVarNums[Aig_ManCo(p, 0)->Id];
+    std::vector<int> uVar(n), pVar(m), xVar(nPis);
+    for (int j = 0; j < n; ++j) uVar[j] = pCnf->pVarNums[Aig_ManCo(p, 1 + j)->Id];
+    for (int j = 0; j < m; ++j) pVar[j] = pCnf->pVarNums[Aig_ManCi(p, nPis + j)->Id];
+    for (int i = 0; i < nPis; ++i) xVar[i] = pCnf->pVarNums[Aig_ManCi(p, i)->Id];
+
+    // simulate the PI assignment of a satisfying model
+    auto learnFromModel = [&]() {
+      std::vector<uint64_t> piWords(nPis);
+      for (int i = 0; i < nPis; ++i) piWords[i] = bmcg2_sat_solver_read_cex_varvalue(pSat, xVar[i]) ? 1ULL : 0ULL;
+      simulate(piWords, 1, 1);
+    };
+
+    std::vector<int> lits(n + m + 1);
+    for (int uv = 0; uv < nU; ++uv) {
+      for (int j = 0; j < n; ++j) lits[j] = Abc_Var2Lit(uVar[j], !((uv >> (n - 1 - j)) & 1));
+      if (!produced[uv]) {
+        if (unprod[uv] || solveBudget(pSat, lits, n, 0) != l_True) {
+          unprod[uv] = 1;
+          continue;
+        }
+        learnFromModel();
+      }
       lits[n + m] = Abc_Var2Lit(muVar, 0);
       for (int cv = 0; cv < nC; ++cv) {
-        if (excl[uv * nC + cv]) continue;
-        if (cv == rootVal[uv]) continue;  // the original root values are always allowed
+        if (!pending(uv, cv)) continue;
         for (int j = 0; j < m; ++j) lits[n + j] = Abc_Var2Lit(pVar[j], !((cv >> (m - 1 - j)) & 1));
-        ++nSatCalls_;
-        if (sat_solver_solve(pSat, &lits[0], &lits[0] + n + m + 1, 0, 0, 0, 0) == l_True) {
+        if (solveBudget(pSat, lits, n + m + 1, 0) == l_True) {
           excl[uv * nC + cv] = 1;
           learnFromModel();
+        } else {
+          proved[uv * nC + cv] = 1;
         }
       }
-      for (int cv = 0; cv < nC; ++cv) bits[cv] = !excl[uv * nC + cv];
     }
-    line += " " + MaskToHex(bits);
+    bmcg2_sat_solver_stop(pSat);
+    Cnf_DataFree(pCnf);
+    Aig_ManStop(p);
   }
-  printf("%s\n", line.c_str());
+  if (verbose_) {
+    int np = 0, nq = 0;
+    for (int uv = 0; uv < nU; ++uv) np += produced[uv];
+    for (char x : proved) nq += x;
+    fprintf(stderr, "[kl]   flex |V|=%d |U|=%d tfo=%zu produced=%d/%d proved-allowed=%d global=%d\n", m, n,
+            tfo.size(), np, nU, nq, (int)needGlobal);
+  }
 
-  if (pSat) sat_solver_delete(pSat);
-  Cnf_DataFree(pCnf);
-  Aig_ManStop(p);
+  allowed.assign((size_t)nU * nC, 1);
+  for (int uv = 0; uv < nU; ++uv)
+    if (produced[uv])
+      for (int cv = 0; cv < nC; ++cv) allowed[(size_t)uv * nC + cv] = !excl[uv * nC + cv];
 }
 
 // Print every V with Out(S) <= V <= S and |V| <= l.
+//
+// Only the nodes of Out(S) are observed outside S, and Out(S) <= V, so forcing
+// V to c affects the POs only through the part of c on Out(S); the remaining
+// roots are unobservable.  Hence A_V(u) = { c : c restricted to Out(S) is in
+// A_Out(S)(u) }, and one flexibility computation per (S, U) suffices.
 void KlFlexSolver::Emit(const KlMax& mc) {
+  const int n = (int)mc.U.size(), nU = 1 << n;
+  const int mo = (int)mc.Out.size(), nCo = 1 << mo;
+  std::vector<char> allowedOut;
+  ComputeFlex(mc.Out, mc.U, allowedOut);
+
+  std::string leafStr;
+  for (int j = 0; j < n; ++j) leafStr += " " + std::to_string(mc.U[j]);
+
   std::vector<int> opt;
   for (int w : mc.S)
     if (!std::binary_search(mc.Out.begin(), mc.Out.end(), w)) opt.push_back(w);
-  const int extra = l_ - (int)mc.Out.size();
+
+  auto print = [&](const std::vector<int>& pick) {
+    std::vector<int> V(mc.Out);
+    V.insert(V.end(), pick.begin(), pick.end());
+    std::sort(V.begin(), V.end());
+    const int m = (int)V.size(), nC = 1 << m;
+    std::vector<int> outPos;  // positions of Out(S) inside V (both sorted)
+    for (int j = 0; j < m; ++j)
+      if (std::binary_search(mc.Out.begin(), mc.Out.end(), V[j])) outPos.push_back(j);
+    std::vector<int> proj(nC);  // c over V -> its restriction to Out(S)
+    for (int c = 0; c < nC; ++c) {
+      int o = 0;
+      for (int j : outPos) o = (o << 1) | ((c >> (m - 1 - j)) & 1);
+      proj[c] = o;
+    }
+    std::string line;
+    for (int j = 0; j < m; ++j) line += (j ? " " : "") + std::to_string(V[j]);
+    line += ":" + leafStr + ":";
+    std::vector<char> bits(nC);
+    for (int u = 0; u < nU; ++u) {
+      for (int c = 0; c < nC; ++c) bits[c] = allowedOut[(size_t)u * nCo + proj[c]];
+      line += " " + MaskToHex(bits);
+    }
+    printf("%s\n", line.c_str());
+  };
+
   std::vector<int> pick;
   struct Rec {
-    static void go(KlFlexSolver* self, const KlMax& mc, const std::vector<int>& opt, int start, int left,
-                   std::vector<int>& pick) {
-      std::vector<int> V(mc.Out);
-      V.insert(V.end(), pick.begin(), pick.end());
-      std::sort(V.begin(), V.end());
-      self->ComputeFlex(V, mc.U);
+    static void go(const std::vector<int>& opt, int start, int left, std::vector<int>& pick,
+                   const std::function<void(const std::vector<int>&)>& f) {
+      f(pick);
       if (left == 0) return;
       for (int i = start; i < (int)opt.size(); ++i) {
         pick.push_back(opt[i]);
-        go(self, mc, opt, i + 1, left - 1, pick);
+        go(opt, i + 1, left - 1, pick, f);
         pick.pop_back();
       }
     }
   };
-  Rec::go(this, mc, opt, 0, extra, pick);
+  Rec::go(opt, 0, l_ - mo, pick, print);
 }
 
 void KlFlexSolver::Run() {
