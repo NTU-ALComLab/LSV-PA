@@ -1,19 +1,17 @@
 #include "lsvCut.h"
 
+#include "proof/fra/fra.h"
 #include "sat/bsat/satSolver.h"
-#include "sat/cnf/cnf.h"
 
 #include <algorithm>
 #include <cassert>
-#include <iterator>
+#include <cstdint>
 #include <set>
 #include <vector>
 
-extern "C" {
-Aig_Man_t* Abc_NtkToDar(Abc_Ntk_t* pNtk, int fExors, int fRegisters);
-}
-
 namespace {
+
+const int kMaxLeaves = 6;
 
 struct KlCut {
   std::vector<int> V, U;  // Sorted node IDs of the roots and the leaves.
@@ -22,245 +20,780 @@ struct KlCut {
   }
 };
 
-bool Has(const std::vector<int>& s, int id) {
-  return std::binary_search(s.begin(), s.end(), id);
-}
-
 void PrintIds(const std::vector<int>& ids) {
   for (size_t i = 0; i < ids.size(); ++i)
     printf(i ? " %d" : "%d", ids[i]);
 }
 
-// (K3) Whether leaf pU has a path to a PI on which no other leaf lies.
-bool ReachesPiAvoiding(Abc_Obj_t* pU, const std::vector<int>& U) {
-  if (Abc_ObjIsCi(pU)) return true;
-  std::set<int> visited;
-  std::vector<Abc_Obj_t*> stack = {Abc_ObjFanin0(pU), Abc_ObjFanin1(pU)};
-  while (!stack.empty()) {
-    Abc_Obj_t* p = stack.back();
-    stack.pop_back();
-    int id = Abc_ObjId(p);
-    if (Has(U, id) || !visited.insert(id).second) continue;
-    if (Abc_ObjIsCi(p)) return true;
-    if (Abc_AigNodeIsConst(p)) continue;
-    stack.push_back(Abc_ObjFanin0(p));
-    stack.push_back(Abc_ObjFanin1(p));
-  }
+// ---------------------------------------------------------------------------
+// Small sorted leaf sets
+// ---------------------------------------------------------------------------
+
+struct Cut {
+  int n = 0;
+  int leaf[kMaxLeaves];
+  uint64_t sig = 0;  // Bloom signature for fast subset rejection.
+};
+
+uint64_t LeafSig(int id) { return UINT64_C(1) << (id & 63); }
+
+Cut UnitCut(int id) {
+  Cut c;
+  c.n = 1;
+  c.leaf[0] = id;
+  c.sig = LeafSig(id);
+  return c;
+}
+
+bool CutHas(const Cut& c, int id) {
+  if (!(c.sig & LeafSig(id))) return false;
+  for (int i = 0; i < c.n; ++i)
+    if (c.leaf[i] == id) return true;
   return false;
 }
 
-// Returns the size of the KL cut (U, V), or -1 if it violates (K1)-(K4).
-// The size limits of (K1) are guaranteed by the enumeration.
-int KlCutSize(Abc_Ntk_t* pNtk, const std::vector<int>& V,
-              const std::vector<int>& U) {
-  // (K1) U and V are disjoint.
-  for (int v : V)
-    if (Has(U, v)) return -1;
-
-  // (K2) Traverse from the roots towards the PIs, stopping at the leaves.
-  // Roots inside the cone of another root are passed through.
-  std::set<int> visited, interior, reached;
-  std::vector<Abc_Obj_t*> stack;
-  for (int v : V) stack.push_back(Abc_NtkObj(pNtk, v));
-  while (!stack.empty()) {
-    Abc_Obj_t* p = stack.back();
-    stack.pop_back();
-    int id = Abc_ObjId(p);
-    if (!visited.insert(id).second) continue;
-    if (Has(U, id)) {
-      reached.insert(id);
-      continue;
-    }
-    if (Abc_ObjIsCi(p)) return -1;  // A path reaches a PI avoiding U.
-    if (Abc_AigNodeIsConst(p)) continue;
-    if (!Has(V, id)) interior.insert(id);
-    stack.push_back(Abc_ObjFanin0(p));
-    stack.push_back(Abc_ObjFanin1(p));
+// Whether a is a subset of b.
+bool CutSubset(const Cut& a, const Cut& b) {
+  if (a.n > b.n || (a.sig & ~b.sig)) return false;
+  int j = 0;
+  for (int i = 0; i < a.n; ++i) {
+    while (j < b.n && b.leaf[j] < a.leaf[i]) ++j;
+    if (j == b.n || b.leaf[j] != a.leaf[i]) return false;
+    ++j;
   }
-
-  // (K3) Every leaf is reached from a root and continues to a PI alone.
-  if (reached.size() != U.size()) return -1;
-  for (int u : U)
-    if (!ReachesPiAvoiding(Abc_NtkObj(pNtk, u), U)) return -1;
-
-  // (K4) Interior nodes only feed interior nodes or roots, never a PO.
-  for (int w : interior) {
-    Abc_Obj_t *p = Abc_NtkObj(pNtk, w), *pFanout;
-    int j;
-    Abc_ObjForEachFanout(p, pFanout, j) {
-      if (Abc_ObjIsCo(pFanout)) return -1;
-      int fid = Abc_ObjId(pFanout);
-      if (!interior.count(fid) && !Has(V, fid)) return -1;
-    }
-  }
-  return (int)V.size() + (int)interior.size();
+  return true;
 }
 
-class KlEnumerator {
- public:
-  KlEnumerator(Abc_Ntk_t* pNtk, int k, int l) : pNtk_(pNtk), k_(k), l_(l) {
-    std::vector<Lsv_Cuts> cuts(Abc_NtkObjNumMax(pNtk));
-    std::vector<bool> done(cuts.size(), false);
-    Abc_Obj_t* pObj;
-    int i;
-    Abc_NtkForEachNode(pNtk, pObj, i) {  // AND nodes in ascending ID order.
-      int id = Abc_ObjId(pObj);
-      Lsv_Cuts mine;
-      for (const Lsv_Cut& c : Lsv_EnumerateCuts(pObj, k, cuts, done))
-        if (!(c.size() == 1 && c[0] == id)) mine.push_back(c);  // Not {v}.
-      nodeIds_.push_back(id);
-      nodeCuts_.push_back(mine);
-    }
+// out = a U b; fails if the union has more than k leaves.
+bool CutMerge(const Cut& a, const Cut& b, int k, Cut& out) {
+  int i = 0, j = 0;
+  out.n = 0;
+  while (i < a.n || j < b.n) {
+    int x;
+    if (j == b.n || (i < a.n && a.leaf[i] < b.leaf[j]))
+      x = a.leaf[i++];
+    else if (i == a.n || b.leaf[j] < a.leaf[i])
+      x = b.leaf[j++];
+    else
+      x = a.leaf[i++], ++j;
+    if (out.n == k) return false;
+    out.leaf[out.n++] = x;
   }
+  out.sig = a.sig | b.sig;
+  return true;
+}
 
-  const std::vector<KlCut>& Run() {
-    std::vector<int> V, U;
-    Combine(0, V, U);
-    return maxCuts_;
+// Adds m to a list of pairwise non-dominated cuts.
+void AddCut(std::vector<Cut>& list, const Cut& m) {
+  for (const Cut& e : list)
+    if (CutSubset(e, m)) return;
+  list.erase(std::remove_if(list.begin(), list.end(),
+                            [&](const Cut& e) { return CutSubset(m, e); }),
+             list.end());
+  list.push_back(m);
+}
+
+// Traversal marks that are reset in O(1).
+class Marks {
+ public:
+  explicit Marks(int n) : mark_(n, 0) {}
+  void Next() { ++cur_; }
+  bool Has(int id) const { return mark_[id] == cur_; }
+  void Set(int id) { mark_[id] = cur_; }
+  bool TestAndSet(int id) {
+    if (mark_[id] == cur_) return true;
+    mark_[id] = cur_;
+    return false;
   }
 
  private:
-  // Every root v of a KL cut reaches a k-feasible cut of v, and the leaves
-  // are the union of these cuts, so picking one cut per root covers all KL
-  // cuts. Different picks may give the same (U, V), hence the dedup set.
-  void Combine(int start, std::vector<int>& V, const std::vector<int>& U) {
-    for (int i = start; i < (int)nodeIds_.size(); ++i) {
-      for (const Lsv_Cut& c : nodeCuts_[i]) {
-        std::vector<int> merged;
-        std::set_union(U.begin(), U.end(), c.begin(), c.end(),
-                       std::back_inserter(merged));
-        if ((int)merged.size() > k_) continue;
-        V.push_back(nodeIds_[i]);
-        Consider(V, merged);
-        if ((int)V.size() < l_) Combine(i + 1, V, merged);
-        V.pop_back();
+  std::vector<unsigned> mark_;
+  unsigned cur_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Checking (K1)-(K4) of a candidate
+// ---------------------------------------------------------------------------
+
+class KlChecker {
+ public:
+  explicit KlChecker(Abc_Ntk_t* pNtk)
+      : pNtk_(pNtk), inU_(Abc_NtkObjNumMax(pNtk)), inV_(inU_),
+        inI_(inU_), visit_(inU_) {}
+
+  // Number of nodes reached from the roots before the leaves.
+  int ConeSize(int root, const Cut& U) {
+    std::vector<int> V(1, root);
+    int nInterior = Traverse(V, U, nullptr);
+    return nInterior < 0 ? -1 : 1 + nInterior;
+  }
+
+  // Returns the size |V| + |I(U, V)|, or -1 if (K2) fails. *pValid is set
+  // only if the size is at least minSize; smaller candidates are not checked.
+  int Evaluate(const std::vector<int>& V, const Cut& U, int minSize,
+               bool* pValid) {
+    *pValid = false;
+    int nReached = 0;
+    int nInterior = Traverse(V, U, &nReached);
+    if (nInterior < 0) return -1;
+    int size = (int)V.size() + nInterior;
+    if (size < minSize) return size;
+    // (K1) U and V are disjoint (inV_ is set by Traverse).
+    for (int i = 0; i < U.n; ++i)
+      if (inV_.Has(U.leaf[i])) return size;
+    // (K3) Every leaf is reached from a root ...
+    if (nReached != U.n) return size;
+    // (K4) Interior nodes only feed interior nodes or roots, never a PO.
+    inI_.Next();
+    for (int w : interior_) inI_.Set(w);
+    for (int w : interior_) {
+      Abc_Obj_t *pObj = Abc_NtkObj(pNtk_, w), *pFanout;
+      int j;
+      Abc_ObjForEachFanout(pObj, pFanout, j) {
+        if (Abc_ObjIsCo(pFanout)) return size;
+        int fid = Abc_ObjId(pFanout);
+        if (!inI_.Has(fid) && !inV_.Has(fid)) return size;
       }
+    }
+    // (K3) ... and continues to a PI without passing another leaf.
+    for (int i = 0; i < U.n; ++i)
+      if (!ReachesPiAvoidingLeaves(Abc_NtkObj(pNtk_, U.leaf[i]))) return size;
+    *pValid = true;
+    return size;
+  }
+
+ private:
+  // (K2) Traverses from V towards the PIs and stops at U. Roots inside the
+  // cone of another root are passed through. Returns the interior size, or
+  // -1 if a PI is reached without passing a leaf.
+  int Traverse(const std::vector<int>& V, const Cut& U, int* pReached) {
+    inU_.Next();
+    for (int i = 0; i < U.n; ++i) inU_.Set(U.leaf[i]);
+    inV_.Next();
+    for (int v : V) inV_.Set(v);
+    visit_.Next();
+    interior_.clear();
+    int nReached = 0;
+    stack_.clear();
+    for (int v : V) stack_.push_back(Abc_NtkObj(pNtk_, v));
+    while (!stack_.empty()) {
+      Abc_Obj_t* p = stack_.back();
+      stack_.pop_back();
+      int id = Abc_ObjId(p);
+      if (visit_.TestAndSet(id)) continue;
+      if (inU_.Has(id)) {
+        ++nReached;
+        continue;
+      }
+      if (Abc_ObjIsCi(p)) return -1;
+      if (Abc_AigNodeIsConst(p)) continue;
+      if (!inV_.Has(id)) interior_.push_back(id);
+      stack_.push_back(Abc_ObjFanin0(p));
+      stack_.push_back(Abc_ObjFanin1(p));
+    }
+    if (pReached) *pReached = nReached;
+    return (int)interior_.size();
+  }
+
+  // Pushes the fanins of p so that the one closer to a PI is popped first.
+  void PushFanins(Abc_Obj_t* p) {
+    Abc_Obj_t *p0 = Abc_ObjFanin0(p), *p1 = Abc_ObjFanin1(p);
+    if (dist_[Abc_ObjId(p0)] < dist_[Abc_ObjId(p1)]) std::swap(p0, p1);
+    stack_.push_back(p0);
+    stack_.push_back(p1);
+  }
+
+  // Uses inU_ as set by the last Traverse. The search heads for the closest
+  // PI first, which usually finds a path after a few steps even in deep
+  // arithmetic logic.
+  bool ReachesPiAvoidingLeaves(Abc_Obj_t* pLeaf) {
+    if (Abc_ObjIsCi(pLeaf)) return true;
+    visit_.Next();
+    stack_.clear();
+    PushFanins(pLeaf);
+    while (!stack_.empty()) {
+      Abc_Obj_t* p = stack_.back();
+      stack_.pop_back();
+      int id = Abc_ObjId(p);
+      if (inU_.Has(id) || visit_.TestAndSet(id)) continue;
+      if (Abc_ObjIsCi(p)) return true;
+      if (Abc_AigNodeIsConst(p)) continue;
+      PushFanins(p);
+    }
+    return false;
+  }
+
+ public:
+  // Distance from each node to its closest PI (fanins before fanouts).
+  void ComputeDistances(const std::vector<Abc_Obj_t*>& topo) {
+    const int kFar = 1 << 30;
+    dist_.assign(Abc_NtkObjNumMax(pNtk_), kFar);
+    Abc_Obj_t* pObj;
+    int i;
+    Abc_NtkForEachCi(pNtk_, pObj, i) dist_[Abc_ObjId(pObj)] = 0;
+    for (Abc_Obj_t* p : topo)
+      dist_[Abc_ObjId(p)] = 1 + std::min(dist_[Abc_ObjFaninId0(p)],
+                                         dist_[Abc_ObjFaninId1(p)]);
+  }
+
+ private:
+  Abc_Ntk_t* pNtk_;
+  std::vector<int> dist_;
+  Marks inU_, inV_, inI_, visit_;
+  std::vector<int> interior_;
+  std::vector<Abc_Obj_t*> stack_;
+};
+
+// ---------------------------------------------------------------------------
+// Enumerating maximum KL cuts
+// ---------------------------------------------------------------------------
+//
+// For a KL cut (U, V), let R_v be the leaves that root v reaches without
+// passing another leaf. R_v is a minimal cut of v: a leaf u in R_v is reached
+// from v avoiding the other leaves, and by (K3) continues to a PI avoiding
+// them, so no proper subset of R_v cuts v. Hence U is the union of one
+// minimal (non-trivial) cut per root, and only minimal cuts are enumerated.
+//
+// Every pair (root, minimal cut) is an item whose volume is the number of
+// nodes from the root down to the cut. The size of a KL cut is at most the
+// sum of the volumes of its items, and adding roots never enlarges the cone
+// of the existing roots (the leaf set only grows). Items are sorted by
+// decreasing volume and combined by branch and bound on this upper bound.
+// An item with t leaves fits next to the current leaves U only if it shares
+// at least r = t + |U| - k of them. If r <= 0 all items with t leaves are
+// scanned; otherwise, by pigeonhole, it suffices to scan the items containing
+// one of the |U| - r + 1 leaves of U with the shortest item lists.
+
+struct Item {
+  int root;
+  int vol;
+  Cut cut;
+};
+
+class KlEnumerator {
+ public:
+  KlEnumerator(Abc_Ntk_t* pNtk, int k, int l)
+      : pNtk_(pNtk), k_(k), l_(l), checker_(pNtk) {
+    EnumerateItems();
+    for (int d = 0; d < l_; ++d) seen_.emplace_back(items_.size() + 1);
+  }
+
+  std::vector<KlCut> Run() {
+    std::vector<int> V;
+    Cut U;
+    Extend(0, -1, V, U, 0);
+    return std::vector<KlCut>(maxCuts_.begin(), maxCuts_.end());
+  }
+
+ private:
+  void EnumerateItems() {
+    int nObjs = Abc_NtkObjNumMax(pNtk_);
+    std::vector<std::vector<Cut>> cuts(nObjs);
+    cuts[Abc_ObjId(Abc_AigConst1(pNtk_))].push_back(Cut());
+    Abc_Obj_t* pObj;
+    int i;
+    Abc_NtkForEachCi(pNtk_, pObj, i)
+      cuts[Abc_ObjId(pObj)].push_back(UnitCut(Abc_ObjId(pObj)));
+
+    std::vector<Abc_Obj_t*> topo;
+    Vec_Ptr_t* vNodes = Abc_NtkDfs(pNtk_, 1);  // Fanins before fanouts.
+    Vec_PtrForEachEntry(Abc_Obj_t*, vNodes, pObj, i) topo.push_back(pObj);
+    Vec_PtrFree(vNodes);
+    checker_.ComputeDistances(topo);
+
+    for (Abc_Obj_t* pObj : topo) {
+      int id = Abc_ObjId(pObj);
+      std::vector<Cut>& list = cuts[id];
+      for (const Cut& a : cuts[Abc_ObjFaninId0(pObj)])
+        for (const Cut& b : cuts[Abc_ObjFaninId1(pObj)]) {
+          Cut m;
+          if (CutMerge(a, b, k_, m)) AddCut(list, m);
+        }
+      for (const Cut& c : list) {
+        int vol = checker_.ConeSize(id, c);
+        assert(vol > 0);
+        items_.push_back(Item{id, vol, c});
+      }
+      list.push_back(UnitCut(id));  // Only used by the fanouts.
+    }
+
+    std::sort(items_.begin(), items_.end(),
+              [](const Item& a, const Item& b) {
+                if (a.vol != b.vol) return a.vol > b.vol;
+                if (a.root != b.root) return a.root < b.root;
+                return std::lexicographical_compare(
+                    a.cut.leaf, a.cut.leaf + a.cut.n, b.cut.leaf,
+                    b.cut.leaf + b.cut.n);
+              });
+    bySize_.assign(kMaxLeaves + 1, std::vector<int>());
+    for (int t = 0; t <= kMaxLeaves; ++t)
+      byLeafSize_[t].assign(t >= 1 && t <= k_ ? nObjs : 0, std::vector<int>());
+    for (int p = 0; p < (int)items_.size(); ++p) {
+      const Cut& c = items_[p].cut;
+      for (int j = 0; j < c.n; ++j) byLeafSize_[c.n][c.leaf[j]].push_back(p);
+      bySize_[c.n].push_back(p);
     }
   }
 
-  void Consider(const std::vector<int>& V, const std::vector<int>& U) {
-    KlCut cut{V, U};
-    if (!tried_.insert(cut).second) return;
-    int size = KlCutSize(pNtk_, V, U);
-    if (size < 0) return;
+  // Extends roots V (leaves U, actual size A) by items after position last.
+  void Extend(int depth, int last, std::vector<int>& V, const Cut& U, int A) {
+    const int slots = l_ - depth;
+    Marks& seen = seen_[depth];
+    seen.Next();
+    auto scan = [&](const std::vector<int>& list) {
+      for (auto it = std::upper_bound(list.begin(), list.end(), last);
+           it != list.end(); ++it) {
+        int p = *it;
+        if (A + slots * items_[p].vol < best_) break;  // List is by volume.
+        if (seen.TestAndSet(p)) continue;
+        Choose(depth, p, V, U);
+      }
+    };
+    if (depth == 0) {
+      for (int p = 0; p < (int)items_.size(); ++p) {
+        if (slots * items_[p].vol < best_) break;
+        Choose(depth, p, V, U);
+      }
+      return;
+    }
+    for (int t = 1; t <= k_; ++t) {
+      int r = t + U.n - k_;  // Leaves an item of size t must share with U.
+      if (r <= 0) {
+        scan(bySize_[t]);
+        continue;
+      }
+      const std::vector<std::vector<int>>& index = byLeafSize_[t];
+      int order[kMaxLeaves];
+      for (int i = 0; i < U.n; ++i) order[i] = U.leaf[i];
+      std::sort(order, order + U.n, [&](int a, int b) {
+        return index[a].size() < index[b].size();
+      });
+      for (int i = 0; i < U.n - r + 1; ++i) scan(index[order[i]]);
+    }
+  }
+
+  void Choose(int depth, int p, std::vector<int>& V, const Cut& U) {
+    const Item& item = items_[p];
+    // (K1) Roots are distinct and never leaves; this cannot be repaired by
+    // adding more roots, so the branch is cut.
+    if (std::find(V.begin(), V.end(), item.root) != V.end()) return;
+    if (CutHas(U, item.root)) return;
+    for (int v : V)
+      if (CutHas(item.cut, v)) return;
+    Cut merged;
+    if (!CutMerge(U, item.cut, k_, merged)) return;
+
+    V.push_back(item.root);
+    bool valid;
+    int size = checker_.Evaluate(V, merged, best_, &valid);
+    if (valid) Record(V, merged, size);
+    if (size >= 0 && depth + 1 < l_) Extend(depth + 1, p, V, merged, size);
+    V.pop_back();
+  }
+
+  void Record(const std::vector<int>& V, const Cut& U, int size) {
     if (size > best_) {
       best_ = size;
       maxCuts_.clear();
     }
-    if (size == best_) maxCuts_.push_back(cut);
+    KlCut cut;
+    cut.V = V;
+    std::sort(cut.V.begin(), cut.V.end());
+    cut.U.assign(U.leaf, U.leaf + U.n);
+    maxCuts_.insert(cut);
   }
 
   Abc_Ntk_t* pNtk_;
-  int k_, l_, best_ = -1;
-  std::vector<int> nodeIds_;
-  std::vector<Lsv_Cuts> nodeCuts_;
-  std::set<KlCut> tried_;
-  std::vector<KlCut> maxCuts_;
+  int k_, l_, best_ = 1;  // Every KL cut has size at least 1.
+  KlChecker checker_;
+  std::vector<Item> items_;
+  std::vector<std::vector<int>> bySize_;                     // [t] -> items
+  std::vector<std::vector<int>> byLeafSize_[kMaxLeaves + 1];  // [t][leaf]
+  std::vector<Marks> seen_;  // Items already tried, per depth.
+  std::set<KlCut> maxCuts_;
 };
 
-// Miter of Fig. 2. PIs: X (original order), then p_1..p_m (order of V).
-// POs: mu, then the leaves u_1..u_n taken from copy C.
-Abc_Ntk_t* BuildMiter(Abc_Ntk_t* pNtk, const KlCut& cut) {
-  Abc_Ntk_t* pMiter = Abc_NtkAlloc(ABC_NTK_STRASH, ABC_FUNC_AIG, 1);
-  Abc_Aig_t* pMan = (Abc_Aig_t*)pMiter->pManFunc;
-  std::vector<Abc_Obj_t*> c0(Abc_NtkObjNumMax(pNtk), nullptr);
-  std::vector<Abc_Obj_t*> c1(c0.size(), nullptr);
-  Abc_Obj_t* pObj;
-  int i;
+// ---------------------------------------------------------------------------
+// Flexibility
+// ---------------------------------------------------------------------------
+//
+// The question of Step 2 for a leaf value u and root values c is answered in
+// three ways, cheapest first:
+//  1. By (K2) the roots are functions of the leaves. Their values orig(u) are
+//     always allowed once u is produced.
+//  2. Random simulation: a pattern with U = u proves that u is produced, and
+//     if forcing the roots to c changes a PO under it, c is not allowed.
+//  3. SAT for the remaining questions. Each one first gets a short run of a
+//     shared solver; a hard one is then specialized and proven by fraiging.
+//
+// Instead of building a miter network per cut, one solver holds the CNF of N
+// (variable = object ID), which plays the role of copy C. For a cut, only the
+// transitive fanout (TFO) of V is added again as copy C', together with mu;
+// the rest of C' is shared with C. These clauses only define fresh variables,
+// so they stay sound for later cuts, and learned clauses about N are reused.
 
-  int constId = Abc_ObjId(Abc_AigConst1(pNtk));
-  c0[constId] = c1[constId] = Abc_AigConst1(pMiter);
-  Abc_NtkForEachCi(pNtk, pObj, i)
-    c0[Abc_ObjId(pObj)] = c1[Abc_ObjId(pObj)] = Abc_NtkCreatePi(pMiter);
-  for (int v : cut.V) c1[v] = Abc_NtkCreatePi(pMiter);
+class FlexEngine {
+ public:
+  static const int kWords = 8;  // 512 random patterns.
 
-  // Structural hashing shares the logic of C and C' outside the TFO of V.
-  Vec_Ptr_t* vNodes = Abc_NtkDfs(pNtk, 1);  // Include dangling nodes.
-  Vec_PtrForEachEntry(Abc_Obj_t*, vNodes, pObj, i) {
-    int id = Abc_ObjId(pObj);
-    int f0 = Abc_ObjFaninId0(pObj), f1 = Abc_ObjFaninId1(pObj);
-    int n0 = Abc_ObjFaninC0(pObj), n1 = Abc_ObjFaninC1(pObj);
-    c0[id] = Abc_AigAnd(pMan, Abc_ObjNotCond(c0[f0], n0),
-                        Abc_ObjNotCond(c0[f1], n1));
-    if (!Has(cut.V, id))
-      c1[id] = Abc_AigAnd(pMan, Abc_ObjNotCond(c1[f0], n0),
-                          Abc_ObjNotCond(c1[f1], n1));
+  explicit FlexEngine(Abc_Ntk_t* pNtk)
+      : pNtk_(pNtk), nObjs_(Abc_NtkObjNumMax(pNtk)), rank_(nObjs_, -1),
+        sim_((size_t)nObjs_ * kWords), buf_((size_t)nObjs_ * kWords),
+        inTfo_(nObjs_), rootIdx_(nObjs_, -1), copyVar_(nObjs_, -1) {
+    Abc_Obj_t* pObj;
+    int i;
+    Vec_Ptr_t* vNodes = Abc_NtkDfs(pNtk, 1);  // Fanins before fanouts.
+    Vec_PtrForEachEntry(Abc_Obj_t*, vNodes, pObj, i) {
+      rank_[Abc_ObjId(pObj)] = (int)topo_.size();
+      topo_.push_back(pObj);
+    }
+    Vec_PtrFree(vNodes);
+    Simulate();
+    BuildBaseSolver();
   }
-  Vec_PtrFree(vNodes);
 
-  Abc_Obj_t* mu = Abc_ObjNot(Abc_AigConst1(pMiter));
-  Abc_NtkForEachCo(pNtk, pObj, i) {
-    int d = Abc_ObjFaninId0(pObj), fc = Abc_ObjFaninC0(pObj);
-    mu = Abc_AigOr(pMan, mu,
-                   Abc_AigXor(pMan, Abc_ObjNotCond(c0[d], fc),
-                              Abc_ObjNotCond(c1[d], fc)));
+  ~FlexEngine() {
+    if (pSat_) sat_solver_delete(pSat_);
   }
-  Abc_ObjAddFanin(Abc_NtkCreatePo(pMiter), mu);
-  for (int u : cut.U) Abc_ObjAddFanin(Abc_NtkCreatePo(pMiter), c0[u]);
 
-  Abc_NtkAddDummyPiNames(pMiter);
-  Abc_NtkAddDummyPoNames(pMiter);
-  return pMiter;
-}
+  void Print(const KlCut& cut) {
+    const int n = cut.U.size(), m = cut.V.size();
+    const int nU = 1 << n;
+    const unsigned full = (1u << (1 << m)) - 1;
+    for (int j = 0; j < m; ++j) rootIdx_[cut.V[j]] = j;
+    CollectTfo(cut);
 
-int Solve(sat_solver* pSat, std::vector<int>& lits) {
-  return sat_solver_solve(pSat, lits.data(), lits.data() + lits.size(), 0, 0,
-                          0, 0);
-}
+    // 1. Root values implied by each leaf value.
+    std::vector<int> orig(nU, 0);
+    for (int j = 0; j < m; ++j) {
+      uint64_t tt = Lsv_CutTruth(Abc_NtkObj(pNtk_, cut.V[j]), cut.U);
+      for (int u = 0; u < nU; ++u)
+        if ((tt >> u) & 1) orig[u] |= 1 << (m - 1 - j);
+    }
 
-void PrintKlFlex(Abc_Ntk_t* pNtk, const KlCut& cut) {
-  const int n = cut.U.size(), m = cut.V.size();
-  const int nCis = Abc_NtkCiNum(pNtk);
-  Abc_Ntk_t* pMiter = BuildMiter(pNtk, cut);
-  Aig_Man_t* pAig = Abc_NtkToDar(pMiter, 0, 0);
-  // No PO is asserted; mu and U are constrained by assumptions only.
-  Cnf_Dat_t* pCnf = Cnf_Derive(pAig, Aig_ManCoNum(pAig));
-  sat_solver* pSat = (sat_solver*)Cnf_DataWriteIntoSolver(pCnf, 1, 0);
-  assert(pSat != nullptr);
-
-  int varMu = pCnf->pVarNums[Aig_ManCo(pAig, 0)->Id];
-  std::vector<int> varU(n), varP(m);
-  for (int i = 0; i < n; ++i)
-    varU[i] = pCnf->pVarNums[Aig_ManCo(pAig, 1 + i)->Id];
-  for (int j = 0; j < m; ++j)
-    varP[j] = pCnf->pVarNums[Aig_ManCi(pAig, nCis + j)->Id];
-
-  PrintIds(cut.V);
-  printf(": ");
-  PrintIds(cut.U);
-  printf(":");
-  for (int u = 0; u < (1 << n); ++u) {
-    std::vector<int> lits;
-    for (int i = 0; i < n; ++i)  // u_1 (smallest ID) is the MSB.
-      lits.push_back(Abc_Var2Lit(varU[i], !((u >> (n - 1 - i)) & 1)));
-    unsigned mask = 0;
-    if (Solve(pSat, lits) == l_False) {
-      mask = (1u << (1 << m)) - 1;  // u is never produced.
-    } else {
-      for (int c = 0; c < (1 << m); ++c) {
-        std::vector<int> a = lits;
-        for (int j = 0; j < m; ++j)
-          a.push_back(Abc_Var2Lit(varP[j], !((c >> (m - 1 - j)) & 1)));
-        a.push_back(Abc_Var2Lit(varMu, 0));
-        // UNSAT: no PI assignment producing u notices roots forced to c.
-        if (Solve(pSat, a) == l_False) mask |= 1u << c;
+    // 2. Simulation.
+    std::vector<uint64_t> match((size_t)nU * kWords);
+    std::vector<char> seen(nU, 0);
+    for (int u = 0; u < nU; ++u) {
+      for (int w = 0; w < kWords; ++w) {
+        uint64_t x = ~UINT64_C(0);
+        for (int i = 0; i < n; ++i) {
+          uint64_t leaf = Sim(cut.U[i])[w];
+          x &= ((u >> (n - 1 - i)) & 1) ? leaf : ~leaf;
+        }
+        match[(size_t)u * kWords + w] = x;
+        if (x) seen[u] = 1;
       }
     }
-    printf(" %X", mask);
-  }
-  printf("\n");
+    std::vector<unsigned> refuted(nU, 0);
+    for (int c = 0; c < (1 << m); ++c) {
+      uint64_t diff[kWords];
+      SimulateForced(c, m, diff);
+      for (int u = 0; u < nU; ++u) {
+        if (!seen[u]) continue;
+        for (int w = 0; w < kWords; ++w)
+          if (match[(size_t)u * kWords + w] & diff[w]) {
+            refuted[u] |= 1u << c;
+            break;
+          }
+      }
+    }
 
-  sat_solver_delete(pSat);
-  Cnf_DataFree(pCnf);
-  Aig_ManStop(pAig);
-  Abc_NtkDelete(pMiter);
-}
+    // 3. SAT for the rest. mask[u] holds the proven allowed values, todo[u]
+    // the values still to be decided.
+    std::vector<unsigned> mask(nU, 0), todo(nU, 0);
+    bool needSat = false;
+    for (int u = 0; u < nU; ++u) {
+      if (seen[u]) {
+        mask[u] = 1u << orig[u];
+        todo[u] = full & ~refuted[u] & ~mask[u];
+      }
+      if (!seen[u] || todo[u]) needSat = true;
+    }
+    if (needSat) {
+      AddCopy(cut);
+      for (int u = 0; u < nU; ++u) {
+        std::vector<int> lits;
+        for (int i = 0; i < n; ++i)  // u_1 (smallest ID) is the MSB.
+          lits.push_back(Abc_Var2Lit(cut.U[i], !((u >> (n - 1 - i)) & 1)));
+        if (!seen[u]) {
+          if (Decide(lits, cut, u, -1, orig[u]) == l_False) {
+            mask[u] = full;  // u is never produced.
+            continue;
+          }
+          mask[u] = 1u << orig[u];
+          todo[u] = full & ~mask[u];
+        }
+        for (int c = 0; c < (1 << m); ++c) {
+          if (!((todo[u] >> c) & 1)) continue;
+          std::vector<int> a = lits;
+          for (int j = 0; j < m; ++j)
+            a.push_back(Abc_Var2Lit(rootVar_[j], !((c >> (m - 1 - j)) & 1)));
+          a.push_back(Abc_Var2Lit(muVar_, 0));
+          // UNSAT: no PI assignment producing u notices roots forced to c.
+          if (Decide(a, cut, u, c, orig[u]) == l_False) mask[u] |= 1u << c;
+        }
+      }
+    }
+
+    PrintIds(cut.V);
+    printf(": ");
+    PrintIds(cut.U);
+    printf(":");
+    for (int u = 0; u < nU; ++u) printf(" %X", mask[u]);
+    printf("\n");
+    for (int v : cut.V) rootIdx_[v] = -1;
+  }
+
+ private:
+  uint64_t* Sim(int id) { return &sim_[(size_t)id * kWords]; }
+
+  static void AndWords(uint64_t* out, const uint64_t* a, int ca,
+                       const uint64_t* b, int cb) {
+    uint64_t ma = ca ? ~UINT64_C(0) : 0, mb = cb ? ~UINT64_C(0) : 0;
+    for (int w = 0; w < kWords; ++w) out[w] = (a[w] ^ ma) & (b[w] ^ mb);
+  }
+
+  void Simulate() {
+    uint64_t state = UINT64_C(0x5EED5EED12345678);
+    auto next = [&state]() {  // splitmix64
+      uint64_t z = (state += UINT64_C(0x9E3779B97F4A7C15));
+      z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+      z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+      return z ^ (z >> 31);
+    };
+    std::fill_n(Sim(Abc_ObjId(Abc_AigConst1(pNtk_))), kWords, ~UINT64_C(0));
+    Abc_Obj_t* pObj;
+    int i;
+    Abc_NtkForEachCi(pNtk_, pObj, i) {
+      uint64_t* s = Sim(Abc_ObjId(pObj));
+      for (int w = 0; w < kWords; ++w) s[w] = next();
+    }
+    for (Abc_Obj_t* p : topo_)
+      AndWords(Sim(Abc_ObjId(p)), Sim(Abc_ObjFaninId0(p)), Abc_ObjFaninC0(p),
+               Sim(Abc_ObjFaninId1(p)), Abc_ObjFaninC1(p));
+  }
+
+  // Collects the AND nodes in the TFO of V (except the roots) in topological
+  // order and the COs driven by the TFO or by V.
+  void CollectTfo(const KlCut& cut) {
+    inTfo_.Next();
+    tfo_.clear();
+    cos_.clear();
+    std::vector<Abc_Obj_t*> stack;
+    for (int v : cut.V) {
+      inTfo_.Set(v);
+      stack.push_back(Abc_NtkObj(pNtk_, v));
+    }
+    while (!stack.empty()) {
+      Abc_Obj_t *p = stack.back(), *pFanout;
+      stack.pop_back();
+      int j;
+      Abc_ObjForEachFanout(p, pFanout, j) {
+        if (inTfo_.TestAndSet(Abc_ObjId(pFanout))) continue;
+        if (Abc_ObjIsCo(pFanout)) {
+          cos_.push_back(pFanout);
+        } else {
+          tfo_.push_back(pFanout);
+          stack.push_back(pFanout);
+        }
+      }
+    }
+    std::sort(tfo_.begin(), tfo_.end(), [this](Abc_Obj_t* a, Abc_Obj_t* b) {
+      return rank_[Abc_ObjId(a)] < rank_[Abc_ObjId(b)];
+    });
+  }
+
+  // Simulated values in N[V <- c]; valid after SimulateForced.
+  const uint64_t* Forced(int id) {
+    int j = rootIdx_[id];
+    if (j >= 0) return forced_[j];
+    if (inTfo_.Has(id)) return &buf_[(size_t)id * kWords];
+    return Sim(id);
+  }
+
+  // diff[w]: patterns under which forcing the roots to c changes a PO.
+  void SimulateForced(int c, int m, uint64_t* diff) {
+    for (int j = 0; j < m; ++j)
+      std::fill_n(forced_[j], kWords,
+                  ((c >> (m - 1 - j)) & 1) ? ~UINT64_C(0) : 0);
+    for (Abc_Obj_t* p : tfo_)
+      AndWords(&buf_[(size_t)Abc_ObjId(p) * kWords],
+               Forced(Abc_ObjFaninId0(p)), Abc_ObjFaninC0(p),
+               Forced(Abc_ObjFaninId1(p)), Abc_ObjFaninC1(p));
+    std::fill_n(diff, kWords, 0);
+    for (Abc_Obj_t* pCo : cos_) {
+      int d = Abc_ObjFaninId0(pCo);
+      const uint64_t *a = Sim(d), *b = Forced(d);
+      for (int w = 0; w < kWords; ++w) diff[w] |= a[w] ^ b[w];
+    }
+  }
+
+  void AddClause(std::vector<int> lits) {
+    sat_solver_addclause(pSat_, lits.data(), lits.data() + lits.size());
+  }
+
+  void AddAnd(int out, int a, int b) {
+    AddClause({Abc_LitNot(out), a});
+    AddClause({Abc_LitNot(out), b});
+    AddClause({out, Abc_LitNot(a), Abc_LitNot(b)});
+  }
+
+  void BuildBaseSolver() {
+    if (pSat_) sat_solver_delete(pSat_);
+    pSat_ = sat_solver_new();
+    sat_solver_setnvars(pSat_, nObjs_);
+    AddClause({Abc_Var2Lit(Abc_ObjId(Abc_AigConst1(pNtk_)), 0)});
+    for (Abc_Obj_t* p : topo_)
+      AddAnd(Abc_Var2Lit(Abc_ObjId(p), 0),
+             Abc_Var2Lit(Abc_ObjFaninId0(p), Abc_ObjFaninC0(p)),
+             Abc_Var2Lit(Abc_ObjFaninId1(p), Abc_ObjFaninC1(p)));
+  }
+
+  // Literal of object id in copy C'.
+  int CopyLit(int id, int fCompl) {
+    int j = rootIdx_[id];
+    int var = j >= 0 ? rootVar_[j] : inTfo_.Has(id) ? copyVar_[id] : id;
+    return Abc_Var2Lit(var, fCompl);
+  }
+
+  // Adds copy C' of the TFO of V, with the roots replaced by new variables
+  // p_j, and mu = OR over the affected POs of (Z XOR Z').
+  void AddCopy(const KlCut& cut) {
+    const int kMaxExtraVars = 4000000;  // Rebuild to bound the memory.
+    if (sat_solver_nvars(pSat_) > nObjs_ + kMaxExtraVars) BuildBaseSolver();
+    const int m = cut.V.size();
+    int next = sat_solver_nvars(pSat_);
+    sat_solver_setnvars(pSat_, next + m + (int)tfo_.size() +
+                                   (int)cos_.size() + 1);
+    rootVar_.assign(m, 0);
+    for (int j = 0; j < m; ++j) rootVar_[j] = next++;
+    for (Abc_Obj_t* p : tfo_) copyVar_[Abc_ObjId(p)] = next++;
+    for (Abc_Obj_t* p : tfo_)
+      AddAnd(Abc_Var2Lit(copyVar_[Abc_ObjId(p)], 0),
+             CopyLit(Abc_ObjFaninId0(p), Abc_ObjFaninC0(p)),
+             CopyLit(Abc_ObjFaninId1(p), Abc_ObjFaninC1(p)));
+    muVar_ = next++;
+    std::vector<int> big(1, Abc_Var2Lit(muVar_, 1));
+    for (Abc_Obj_t* pCo : cos_) {
+      // The output complement cancels in the XOR.
+      int d = Abc_ObjFaninId0(pCo);
+      int a = Abc_Var2Lit(d, 0), b = CopyLit(d, 0);
+      int x = Abc_Var2Lit(next++, 0);
+      AddClause({Abc_LitNot(x), a, b});
+      AddClause({Abc_LitNot(x), Abc_LitNot(a), Abc_LitNot(b)});
+      AddClause({x, Abc_LitNot(a), b});
+      AddClause({x, a, Abc_LitNot(b)});
+      AddClause({Abc_LitNot(x), Abc_Var2Lit(muVar_, 0)});
+      big.push_back(x);
+    }
+    AddClause(big);  // mu -> some PO differs; mu = 0 if no PO is affected.
+  }
+
+  // Asks whether U = u can be produced (c < 0), or whether forcing the roots
+  // to c can be observed under U = u. Easy questions are answered by the
+  // shared solver; the rest go to a miter specialized to (u, c).
+  int Decide(std::vector<int>& lits, const KlCut& cut, int u, int c,
+             int cOrig) {
+    const int kConfLimit = 2000;
+    int r = sat_solver_solve(pSat_, lits.data(), lits.data() + lits.size(),
+                             kConfLimit, 0, 0, 0);
+    if (r != l_Undef) return r;
+    r = SolveCofactored(cut, u, c, cOrig);
+    if (r != l_Undef) return r;
+    return sat_solver_solve(pSat_, lits.data(), lits.data() + lits.size(), 0,
+                            0, 0, 0);
+  }
+
+  // Builds a miter specialized to (u, c) and proves it by fraiging, as the
+  // cec command of ABC does. Under U(x) = u, every node reading a leaf sees
+  // the constant u_i, unless the leaf lies in the TFO of V (then its value
+  // may change by forcing), and N(x) = N[V <- orig(u)](x). So copy A forces
+  // the roots to c and copy B to orig(u), both with the leaves replaced by
+  // constants; the rest is shared through structural hashing, and constant
+  // propagation removes most of the difference logic. The output is
+  // (U(x) = u) AND (some PO of A differs from B), or only the first part
+  // if c < 0.
+  int SolveCofactored(const KlCut& cut, int u, int c, int cOrig) {
+    const int n = cut.U.size(), m = cut.V.size();
+    Aig_Man_t* p = Aig_ManStart(3 * (int)topo_.size() + 16);
+    std::vector<Aig_Obj_t*> base(nObjs_), a(nObjs_), b(nObjs_);
+    Aig_Obj_t* pConst1 = Aig_ManConst1(p);
+    int constId = Abc_ObjId(Abc_AigConst1(pNtk_));
+    base[constId] = a[constId] = b[constId] = pConst1;
+    auto leafConst = [&](int id) -> Aig_Obj_t* {
+      if (c < 0 || inTfo_.Has(id)) return nullptr;
+      for (int i = 0; i < n; ++i)
+        if (cut.U[i] == id)
+          return Aig_NotCond(pConst1, !((u >> (n - 1 - i)) & 1));
+      return nullptr;
+    };
+    auto rootConst = [&](int value, int j) {
+      return Aig_NotCond(pConst1, !((value >> (m - 1 - j)) & 1));
+    };
+    Abc_Obj_t* pObj;
+    int i;
+    Abc_NtkForEachCi(pNtk_, pObj, i) {
+      int id = Abc_ObjId(pObj);
+      base[id] = a[id] = b[id] = Aig_ObjCreateCi(p);
+      if (Aig_Obj_t* k = leafConst(id)) a[id] = b[id] = k;
+    }
+    for (Abc_Obj_t* pNode : topo_) {
+      int id = Abc_ObjId(pNode);
+      int f0 = Abc_ObjFaninId0(pNode), f1 = Abc_ObjFaninId1(pNode);
+      int c0 = Abc_ObjFaninC0(pNode), c1 = Abc_ObjFaninC1(pNode);
+      base[id] = Aig_And(p, Aig_NotCond(base[f0], c0),
+                         Aig_NotCond(base[f1], c1));
+      if (c < 0) continue;
+      if (rootIdx_[id] >= 0) {
+        a[id] = rootConst(c, rootIdx_[id]);
+        b[id] = rootConst(cOrig, rootIdx_[id]);
+      } else if (Aig_Obj_t* k = leafConst(id)) {
+        a[id] = b[id] = k;
+      } else {
+        a[id] = Aig_And(p, Aig_NotCond(a[f0], c0), Aig_NotCond(a[f1], c1));
+        b[id] = Aig_And(p, Aig_NotCond(b[f0], c0), Aig_NotCond(b[f1], c1));
+      }
+    }
+    Aig_Obj_t* out = pConst1;
+    for (int j = 0; j < n; ++j)
+      out = Aig_And(p, out, Aig_NotCond(base[cut.U[j]],
+                                        !((u >> (n - 1 - j)) & 1)));
+    if (c >= 0) {
+      Aig_Obj_t* diff = Aig_Not(pConst1);
+      for (Abc_Obj_t* pCo : cos_) {
+        int d = Abc_ObjFaninId0(pCo);
+        diff = Aig_Or(p, diff, Aig_Exor(p, a[d], b[d]));
+      }
+      out = Aig_And(p, out, diff);
+    }
+    Aig_ObjCreateCo(p, out);
+    Aig_ManCleanup(p);
+    int r = Fra_FraigCec(&p, 100000, 0);  // 1: UNSAT, 0: SAT, -1: unknown.
+    Aig_ManStop(p);
+    return r == 1 ? l_False : r == 0 ? l_True : l_Undef;
+  }
+
+  Abc_Ntk_t* pNtk_;
+  int nObjs_;
+  std::vector<Abc_Obj_t*> topo_;
+  std::vector<int> rank_;
+  std::vector<uint64_t> sim_, buf_;
+  uint64_t forced_[4][kWords];  // l <= 4 roots.
+  Marks inTfo_;
+  std::vector<int> rootIdx_, copyVar_, rootVar_;
+  std::vector<Abc_Obj_t*> tfo_, cos_;
+  sat_solver* pSat_ = nullptr;
+  int muVar_ = -1;
+};
 
 }  // namespace
 
 int Lsv_NtkKlFlex(Abc_Ntk_t* pNtk, int k, int l) {
-  // Enumerate first: building the miters overwrites traversal IDs.
+  // Enumerate first: the flexibility engine overwrites traversal IDs.
   std::vector<KlCut> maxCuts = KlEnumerator(pNtk, k, l).Run();
-  for (const KlCut& cut : maxCuts) PrintKlFlex(pNtk, cut);
+  if (maxCuts.empty()) return 0;
+  FlexEngine engine(pNtk);
+  for (const KlCut& cut : maxCuts) engine.Print(cut);
   return 0;
 }
