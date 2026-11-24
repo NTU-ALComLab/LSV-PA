@@ -1,0 +1,19 @@
+.model or_of_ands
+
+.inputs a b c d
+.outputs y
+
+# n6 = a AND b
+.names a b n6
+11 1
+
+# n7 = c AND d
+.names c d n7
+11 1
+
+# y = n6 OR n7
+.names n6 n7 y
+1- 1
+-1 1
+
+.end

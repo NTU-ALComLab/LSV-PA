@@ -1,0 +1,28 @@
+.model reconvergent
+
+.inputs a b c d e
+.outputs y
+
+# n6 = a AND b
+.names a b n6
+11 1
+
+# n7 = a AND c
+.names a c n7
+11 1
+
+# n8 = d AND e
+.names d e n8
+11 1
+
+# n9 = n7 OR n8
+.names n7 n8 n9
+1- 1
+-1 1
+
+# y = n6 OR n9
+.names n6 n9 y
+1- 1
+-1 1
+
+.end

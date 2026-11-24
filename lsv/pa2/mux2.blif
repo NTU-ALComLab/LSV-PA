@@ -1,0 +1,19 @@
+.model mux2
+
+.inputs a b s
+.outputs y
+
+# t0 = a & ~s
+.names a s t0
+10 1
+
+# t1 = b & s
+.names b s t1
+11 1
+
+# y = t0 | t1
+.names t0 t1 y
+1- 1
+-1 1
+
+.end
