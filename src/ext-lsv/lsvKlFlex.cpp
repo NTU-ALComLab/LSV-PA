@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <set>
 
@@ -39,7 +40,8 @@ class Search {
       for (const auto& leaves : cuts[obj->Id]) {
         if (contains(leaves, obj->Id)) continue;
         collect({obj->Id}, leaves);
-        choices.push_back({obj->Id, leaves, int(area.size())});
+        if (canCoverFanouts({obj->Id}))
+          choices.push_back({obj->Id, leaves, int(area.size())});
       }
     }
     std::sort(choices.begin(), choices.end(), [](const Candidate& a, const Candidate& b) {
@@ -82,6 +84,39 @@ class Search {
     }
   }
 
+  // In a minimal KL cut each leaf has a path below it avoiding all other
+  // leaves. Thus the first leaves reached from any single root form one of
+  // its minimal cuts, and that single-root area is wholly inside the KL cut.
+  // Every path from this area to a PO needs a root before it can escape.
+  // Paths that avoid all selected roots lower-bound the extra roots needed.
+  bool canCoverFanouts(const Ids& roots) {
+    int paths = 0;
+    for (int source : area) {
+      if (contains(roots, source)) continue;
+      stack.clear();
+      stack.push_back(source);
+      while (!stack.empty()) {
+        auto* node = Abc_NtkObj(ntk, stack.back());
+        stack.pop_back();
+        if (Abc_ObjIsPo(node)) {
+          if (++paths + int(roots.size()) > l) return false;
+          break;
+        }
+        Abc_Obj_t* fanout;
+        int i;
+        Abc_ObjForEachFanout(node, fanout, i) {
+          // collect() already marked the area. A successful path starts at
+          // source and stays outside it. Keep marks across searches so the
+          // paths found for different sources are vertex-disjoint.
+          if (Abc_NodeIsTravIdCurrent(fanout)) continue;
+          Abc_NodeSetTravIdCurrent(fanout);
+          stack.push_back(fanout->Id);
+        }
+      }
+    }
+    return true;
+  }
+
   bool opensPath(const Ids& roots, const Ids& leaves, int removed) {
     Abc_NtkIncrementTravId(ntk);
     stack = roots;
@@ -99,17 +134,19 @@ class Search {
     return false;
   }
 
-  void consider(const Ids& roots, const Ids& leaves) {
-    collect(roots, leaves);
-    const int size = int(area.size());
-    if (size < best) return;
+  bool fanoutFree(const Ids& roots) {
     for (int id : area) {
       if (contains(roots, id)) continue;
       Abc_Obj_t* fanout;
       int i;
       Abc_ObjForEachFanout(Abc_NtkObj(ntk, id), fanout, i)
-        if (!Abc_NodeIsTravIdCurrent(fanout)) return;
+        if (!Abc_NodeIsTravIdCurrent(fanout)) return false;
     }
+    return true;
+  }
+
+  void consider(const Ids& roots, const Ids& leaves) {
+    const int size = int(area.size());
     for (int id : leaves)
       if (!opensPath(roots, leaves, id)) return;
     if (size > best) winners.clear();
@@ -122,7 +159,7 @@ class Search {
   void extend(int start, const Ids& roots, const Ids& leaves, int upper) {
     const int slots = l - int(roots.size());
     if (!slots || start == int(choices.size()) ||
-        upper + slots * (long long)choices[start].size < best) return;
+        upper + slots * static_cast<long long>(choices[start].size) < best) return;
     const int room = k - int(leaves.size());
     for (unsigned mask = 0; mask < (1u << leaves.size()); ++mask) {
       Ids shared = subset(leaves, mask);
@@ -134,21 +171,29 @@ class Search {
         const auto& list = bucket->second;
         for (auto it = std::lower_bound(list.begin(), list.end(), start); it != list.end(); ++it) {
           const auto& choice = choices[*it];
-          if (upper + slots * (long long)choice.size < best) break;
+          if (upper + slots * static_cast<long long>(choice.size) < best) break;
           if (contains(roots, choice.root) || contains(leaves, choice.root)) continue;
-          Ids common;
-          std::set_intersection(leaves.begin(), leaves.end(), choice.leaves.begin(),
-                                choice.leaves.end(), std::back_inserter(common));
-          // Visit only the bucket for the first required shared IDs.
-          if (!std::equal(shared.begin(), shared.end(), common.begin())) continue;
+          if (!shared.empty()) {
+            Ids common;
+            std::set_intersection(leaves.begin(), leaves.end(), choice.leaves.begin(),
+                                  choice.leaves.end(), std::back_inserter(common));
+            // Visit only the bucket for the first required shared IDs.
+            if (!std::equal(shared.begin(), shared.end(), common.begin())) continue;
+          }
           if (std::any_of(roots.begin(), roots.end(), [&](int r) { return contains(choice.leaves, r); }))
             continue;
           Ids nextLeaves, nextRoots = roots;
           Lsv_CutMerge(leaves, choice.leaves, k, nextLeaves);
           nextRoots.insert(std::lower_bound(nextRoots.begin(), nextRoots.end(), choice.root), choice.root);
-          int bound = upper + choice.size;
-          if (bound >= best) consider(nextRoots, nextLeaves);
-          extend(*it + 1, nextRoots, nextLeaves, bound);
+          collect(nextRoots, nextLeaves);
+          int size = int(area.size());
+          if (size + (slots - 1LL) * choice.size < best) continue;
+          if (fanoutFree(nextRoots)) {
+            if (size >= best) consider(nextRoots, nextLeaves);
+          } else if (slots == 1 || !canCoverFanouts(nextRoots)) {
+            continue;
+          }
+          extend(*it + 1, nextRoots, nextLeaves, size);
         }
       }
     }
