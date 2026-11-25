@@ -1,3 +1,4 @@
+#include "lsvCuts.h"
 #include "base/abc/abc.h"
 #include "base/main/main.h"
 #include "base/main/mainInt.h"
@@ -13,7 +14,10 @@ static int Lsv_CommandPrintNodes(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandPA1CutTT(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandPA1CutBDDsize(Abc_Frame_t* pAbc, int argc, char** argv);
 
+int Lsv_CommandKlFlex(Abc_Frame_t*, int, char**);
+
 void init(Abc_Frame_t* pAbc) {
+  Cmd_CommandAdd(pAbc, "LSV", "lsv_kl_flex", Lsv_CommandKlFlex, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_print_nodes", Lsv_CommandPrintNodes, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_tt", Lsv_CommandPA1CutTT, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_bddsize", Lsv_CommandPA1CutBDDsize, 0);
@@ -74,10 +78,6 @@ usage:
 // PA1 4.1: k-feasible cut enumeration + truth tables
 // ---------------------------------------------------------------------------
 
-// A cut is a list of leaf object IDs, kept sorted ascending (at most 6 leaves).
-typedef std::vector<int> Lsv_Cut;
-typedef std::vector<Lsv_Cut> Lsv_CutSet;
-
 // Truth table of the variable at bit position b of the minterm index.
 // Leaf j of an m-leaf cut sits at bit position (m - 1 - j): the first
 // (smallest ID) leaf is the MSB of the input assignment.
@@ -88,85 +88,6 @@ static const uint64_t s_VarMasks[6] = {
 // Keeps only the low 2^nVars bits.
 static inline uint64_t Lsv_TtMask(int nVars) {
   return nVars == 6 ? ~0ULL : ((1ULL << (1 << nVars)) - 1);
-}
-
-// Merges two sorted cuts into pOut (sorted, no duplicate leaves).
-// Returns false if the union has more than k leaves.
-static bool Lsv_CutMerge(const Lsv_Cut& a, const Lsv_Cut& b, int k,
-                         Lsv_Cut& out) {
-  // TODO: linear merge of two sorted vectors, bail out once size exceeds k
-  int i = 0, j = 0;
-  out.clear();
-  while (i < a.size() && j < b.size()) {
-    if (a[i] < b[j]) {
-      out.push_back(a[i]);
-      i++;
-    } else if (a[i] > b[j]) {
-      out.push_back(b[j]);
-      j++;
-    } else {
-      out.push_back(a[i]);
-      i++;
-      j++;
-    }
-    if (out.size() > k) return false;
-  }
-  while (i < a.size()) {
-    out.push_back(a[i]);
-    i++;
-    if (out.size() > k) return false;
-  }
-  while (j < b.size()) {
-    out.push_back(b[j]);
-    j++;
-    if (out.size() > k) return false;
-  }
-  return true;  
-}
-
-// Adds cut c to the set unless an existing cut is a subset of c (this also
-// covers duplicates). Cuts already in the set that are supersets of c are
-// removed.
-static void Lsv_CutSetAdd(Lsv_CutSet& set, const Lsv_Cut& c) {
-  // TODO: dominance check in both directions, then set.push_back(c)
-  for (auto it = set.begin(); it != set.end();) {
-    const Lsv_Cut& existing = *it;
-    // Check if existing cut is a subset of c
-    bool existing_subset = std::includes(c.begin(), c.end(), existing.begin(), existing.end());
-    // Check if c is a subset of existing cut
-    bool c_subset = std::includes(existing.begin(), existing.end(), c.begin(), c.end());
-    if (existing_subset) {
-      return; // c is dominated by an existing cut
-    } else if (c_subset) {
-      it = set.erase(it); // remove the dominated existing cut
-    } else {
-      ++it;
-    }
-  }
-  set.push_back(c);
-}
-
-// Fills vCuts[id] for every PI and AND node, in topological (ID) order.
-static void Lsv_NtkEnumerateCuts(Abc_Ntk_t* pNtk, int k,
-                                 std::vector<Lsv_CutSet>& vCuts) {
-  vCuts.assign(Abc_NtkObjNumMax(pNtk), Lsv_CutSet());
-  Abc_Obj_t* pObj;
-  int i;
-  Abc_NtkForEachPi(pNtk, pObj, i) {
-    vCuts[Abc_ObjId(pObj)].push_back(Lsv_Cut{(int)Abc_ObjId(pObj)});
-  }
-  Abc_NtkForEachNode(pNtk, pObj, i) {
-    Lsv_CutSet& set = vCuts[Abc_ObjId(pObj)];
-    set.push_back(Lsv_Cut{(int)Abc_ObjId(pObj)});  // trivial cut
-    // TODO: for each a in vCuts[fanin0 ID], b in vCuts[fanin1 ID]:
-    //         if Lsv_CutMerge(a, b, k, merged) then Lsv_CutSetAdd(set, merged)
-    for (const Lsv_Cut& a : vCuts[Abc_ObjFaninId0(pObj)]) {
-      for (const Lsv_Cut& b : vCuts[Abc_ObjFaninId1(pObj)]) {
-        Lsv_Cut merged;
-        if (Lsv_CutMerge(a, b, k, merged)) Lsv_CutSetAdd(set, merged);
-      }
-    }
-  }
 }
 
 // Computes the function of pObj in terms of the leaves' values stored in
