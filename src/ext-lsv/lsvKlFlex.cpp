@@ -677,6 +677,7 @@ struct NetworkContext {
   // literals of node IDs, holds under every PI assignment. Later solvers take them
   // as axioms, so a proof along a repeated structure builds on the previous one.
   std::vector<std::vector<int>> lemmas;
+  std::set<std::vector<int>> knownLemmas;  // keeps `lemmas` free of duplicates
 
   void remember(const std::vector<int8_t>& piBits) {
     if (witnesses.size() < 256)
@@ -849,8 +850,7 @@ struct IteMatch {
   int child1 = 0;
 };
 
-inline IteMatch matchIteSupergate(Abc_Ntk_t* ntk, Abc_Obj_t* node,
-                                  const std::vector<int>& useCount,
+inline IteMatch matchIteSupergate(Abc_Obj_t* node, const std::vector<int>& useCount,
                                   const std::vector<uint8_t>& blocked) {
   if (!Abc_ObjFaninC0(node) || !Abc_ObjFaninC1(node)) return {};
   Abc_Obj_t* a = Abc_ObjFanin0(node);
@@ -920,7 +920,7 @@ class LeafConeSolver {
       Abc_Obj_t* node = ctx.topoNodes[idx];
       int id = node->Id;
       if (!encoded[id] || skipped[id]) continue;
-      IteMatch m = matchIteSupergate(ctx.ntk, node, useCount, blocked);
+      IteMatch m = matchIteSupergate(node, useCount, blocked);
       if (m.matched && encoded[m.child0] && encoded[m.child1]) {
         ite[idx] = m;
         skipped[m.child0] = skipped[m.child1] = 1;
@@ -1027,7 +1027,7 @@ class ReachChecker {
           if ((core >> shift) & 1u)
             lemma.push_back(Abc_Var2Lit(leaves[b], (u >> shift) & 1));
         }
-        ctx.lemmas.push_back(std::move(lemma));
+        if (ctx.knownLemmas.insert(lemma).second) ctx.lemmas.push_back(std::move(lemma));
         return false;
       }
       if (solvers[i]->full()) return true;
@@ -1267,7 +1267,7 @@ class DeepSim {
 class Miter {
  public:
   Miter(NetworkContext& ctx, const Cut& roots, const std::set<Cut>& boundaries)
-      : ctx(ctx), roots(roots) {
+      : ctx(ctx), roots(roots), boundariesPtr(&boundaries) {
     // 1. Identify exact TFO of `roots` (without propagating through `roots` as gates).
     std::vector<uint8_t> affected(ctx.maxId, 0);
     for (int r : roots) affected[r] = 1;
@@ -1437,8 +1437,6 @@ class Miter {
     return masks;
   }
 
-  void setContextBoundaries(const std::set<Cut>* bPtr) { boundariesPtr = bPtr; }
-
  private:
   void computeRootTruthTables(const Cut& leaves, std::array<uint64_t, 4>& outWords) const {
     static constexpr uint64_t kVarMasks[6] = {
@@ -1527,7 +1525,7 @@ class Miter {
       Abc_Obj_t* node = ctx.topoNodes[idx];
       int id = node->Id;
       if (!neededC[id] || skippedC[id] || Lsv_CutContains(roots, id)) continue;
-      IteMatch m = matchIteSupergate(ctx.ntk, node, useCountC, blockedC);
+      IteMatch m = matchIteSupergate(node, useCountC, blockedC);
       if (m.matched) {
         iteC[idx] = m;
         skippedC[m.child0] = skippedC[m.child1] = 1;
@@ -1747,10 +1745,7 @@ int Lsv_CommandKlFlex(Abc_Frame_t* frame, int argc, char** argv) {
         return Lsv_CutSubsumes(result.roots, item->first);
       });
       if (found == results.end()) {
-        if (!miter) {
-          miter = std::make_unique<Miter>(ctx, item->first, item->second);
-          miter->setContextBoundaries(&item->second);
-        }
+        if (!miter) miter = std::make_unique<Miter>(ctx, item->first, item->second);
         results.push_back({item->first, miter->compute(leaves)});
         found = results.end() - 1;
       }
