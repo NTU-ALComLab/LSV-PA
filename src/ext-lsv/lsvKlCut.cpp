@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <set>
+#include <utility>
 
 namespace
 {
@@ -12,7 +13,10 @@ public:
   KlCutSearch(Abc_Ntk_t *network, int leafLimit, int rootLimit,
               std::vector<Lsv_KlCut> &result)
       : pNtk(network), k(leafLimit), l(rootLimit), maximumCuts(result),
-        bestSize(-1), isRoot(Abc_NtkObjNumMax(network), false)
+        isRoot(Abc_NtkObjNumMax(network), false),
+        leafMarks(isRoot.size(), 0), visitedMarks(isRoot.size(), 0),
+        interiorMarks(isRoot.size(), 0), piPathMarks(isRoot.size(), 0),
+        lastDescendant(isRoot.size(), 0), candidateId(0), piPathId(0)
   {
   }
 
@@ -23,7 +27,9 @@ public:
 
     Abc_Obj_t *node;
     int i;
-    Abc_NtkForEachNode(pNtk, node, i)
+    // DFS returns fanins before fanouts, including dangling AND nodes.
+    Vec_Ptr_t *topologicalNodes = Abc_NtkDfs(pNtk, 1);
+    Vec_PtrForEachEntry(Abc_Obj_t *, topologicalNodes, node, i)
     {
       if (!Abc_AigNodeIsAnd(node))
         continue;
@@ -34,65 +40,83 @@ public:
       nodeCuts.erase(std::remove(nodeCuts.begin(), nodeCuts.end(), Cut{id}),
                      nodeCuts.end());
     }
-    std::sort(nodes.begin(), nodes.end());
+    Vec_PtrFree(topologicalNodes);
 
-    for (int count = 1; count <= l && count <= static_cast<int>(nodes.size()); ++count)
-      chooseRoots(0, count);
+    for (std::size_t index = 0; index < nodes.size(); ++index)
+      lastDescendant[nodes[index]] = index;
+    for (std::size_t index = nodes.size(); index > 0; --index)
+    {
+      const int id = nodes[index - 1];
+      Abc_Obj_t *fanout;
+      Abc_ObjForEachFanout(Abc_NtkObj(pNtk, id), fanout, i)
+        if (Abc_AigNodeIsAnd(fanout))
+          lastDescendant[id] = std::max(lastDescendant[id],
+                                        lastDescendant[Abc_ObjId(fanout)]);
+    }
+
+    // The empty V has one possible leaf set: the empty union.
+    search(0, CutList{Cut{}});
+
+    // Keep every legal cut throughout the search; filter by size only now.
+    if (!maximumCuts.empty())
+    {
+      const int bestSize = std::max_element(maximumCuts.begin(), maximumCuts.end(),
+          [](const Lsv_KlCut &a, const Lsv_KlCut &b) { return a.size() < b.size(); })->size();
+      maximumCuts.erase(std::remove_if(maximumCuts.begin(), maximumCuts.end(),
+          [bestSize](const Lsv_KlCut &cut) { return cut.size() < bestSize; }),
+          maximumCuts.end());
+    }
     return true;
   }
 
 private:
-  void chooseRoots(std::size_t begin, int remaining)
+  void search(std::size_t begin, const CutList &parentLeaves)
   {
-    if (remaining == 0)
-    {
-      // V is fixed here, so deduplicating U also deduplicates the pair (V, U).
-      seenLeaves.clear();
-      combineCuts(0, Cut{});
+    if (roots.size() == static_cast<std::size_t>(l))
       return;
-    }
-    for (std::size_t i = begin; i + remaining <= nodes.size(); ++i)
+
+    // At index i, recurse on the high (include) branch. Advancing this loop
+    // follows the low (exclude) branch, so recursion depth is at most l.
+    for (std::size_t i = begin; i < nodes.size(); ++i)
     {
       const int id = nodes[i];
       roots.push_back(id);
       isRoot[id] = true;
-      chooseRoots(i + 1, remaining - 1);
+      CutList nextLeaves;
+      std::set<Cut> seenLeaves;
+      for (const Cut &parent : parentLeaves)
+        for (const Cut &nodeCut : cuts[id])
+        {
+          Cut merged;
+          if (!mergeCuts(parent, nodeCut, k, merged) ||
+              std::any_of(merged.begin(), merged.end(),
+                           [this](int leaf) { return isRoot[leaf]; }) ||
+              !seenLeaves.insert(merged).second)
+            continue;
+
+          // checkCandidate records legal cuts and retains partial candidates
+          // only if future roots can still repair their missing conditions.
+          if (checkCandidate(merged, i + 1))
+            nextLeaves.push_back(std::move(merged));
+        }
+      if (!nextLeaves.empty())
+        search(i + 1, nextLeaves);
       isRoot[id] = false;
       roots.pop_back();
     }
   }
 
-  void combineCuts(std::size_t index, const Cut &leaves)
+  bool leafHasPiPath(int leaf)
   {
-    if (index == roots.size())
-    {
-      if (seenLeaves.insert(leaves).second)
-        checkCandidate(leaves);
-      return;
-    }
-    for (const Cut &nodeCut : cuts[roots[index]])
-    {
-      // A root in a partial union cannot disappear in subsequent unions.
-      if (std::any_of(nodeCut.begin(), nodeCut.end(),
-                       [this](int id) { return isRoot[id]; }))
-        continue;
-      Cut merged;
-      if (mergeCuts(leaves, nodeCut, k, merged))
-        combineCuts(index + 1, merged);
-    }
-  }
-
-  bool leafHasPiPath(int leaf, const std::vector<char> &isLeaf) const
-  {
-    std::vector<char> visited(isLeaf.size(), false);
+    ++piPathId;
     Cut pending{leaf};
     while (!pending.empty())
     {
       const int id = pending.back();
       pending.pop_back();
-      if (visited[id] || (id != leaf && isLeaf[id]))
+      if (piPathMarks[id] == piPathId || (id != leaf && leafMarks[id] == candidateId))
         continue;
-      visited[id] = true;
+      piPathMarks[id] = piPathId;
       Abc_Obj_t *node = Abc_NtkObj(pNtk, id);
       if (Abc_ObjIsPi(node))
         return true;
@@ -106,14 +130,11 @@ private:
     return false;
   }
 
-  void checkCandidate(const Cut &leaves)
+  bool checkCandidate(const Cut &leaves, std::size_t nextIndex)
   {
-    const int nodeCount = Abc_NtkObjNumMax(pNtk);
-    std::vector<char> isLeaf(nodeCount, false);
-    std::vector<char> visited(nodeCount, false);
-    std::vector<char> isInterior(nodeCount, false);
+    ++candidateId;
     for (int id : leaves)
-      isLeaf[id] = true;
+      leafMarks[id] = candidateId;
 
     // K2: stop at leaves; reaching an unblocked PI invalidates the cut.
     Cut interior;
@@ -122,21 +143,21 @@ private:
     {
       const int id = pending.back();
       pending.pop_back();
-      if (visited[id])
+      if (visitedMarks[id] == candidateId)
         continue;
-      visited[id] = true;
-      if (isLeaf[id])
+      visitedMarks[id] = candidateId;
+      if (leafMarks[id] == candidateId)
         continue;
       Abc_Obj_t *node = Abc_NtkObj(pNtk, id);
       if (Abc_ObjIsPi(node))
-        return;
+        return false;
       // Constants are neither leaves nor interior AND nodes.
       if (Abc_AigNodeIsConst(node))
         continue;
       if (!isRoot[id])
       {
         interior.push_back(id);
-        isInterior[id] = true;
+        interiorMarks[id] = candidateId;
       }
       Abc_Obj_t *fanin;
       int i;
@@ -144,12 +165,20 @@ private:
         pending.push_back(Abc_ObjId(fanin));
     }
 
-    // K3 needs both a root-to-leaf path and an unblocked leaf-to-PI path.
+    bool legal = true;
+    // Adding leaves cannot restore a blocked leaf-to-PI path. Root-to-leaf
+    // reachability, however, may be restored by including a future root.
     for (int id : leaves)
-      if (!visited[id] || !leafHasPiPath(id, isLeaf))
-        return;
+    {
+      if (!leafHasPiPath(id))
+        return false;
+      if (visitedMarks[id] != candidateId)
+        legal = false;
+    }
 
-    // K4 also rejects PO fanouts, since a PO is neither interior nor a root.
+    // K4 failures may be repaired by roots later in topological order. An
+    // existing interior cannot become a future root, and adding it as a leaf
+    // would make that new leaf redundant (K2 already blocks all its PI paths).
     for (int id : interior)
     {
       Abc_Obj_t *fanout;
@@ -157,33 +186,40 @@ private:
       Abc_ObjForEachFanout(Abc_NtkObj(pNtk, id), fanout, i)
       {
         const int fanoutId = Abc_ObjId(fanout);
-        if (!isInterior[fanoutId] && !isRoot[fanoutId])
-          return;
+        if (interiorMarks[fanoutId] == candidateId || isRoot[fanoutId])
+          continue;
+        if (!Abc_AigNodeIsAnd(fanout) || lastDescendant[fanoutId] < nextIndex)
+          return false;
+        legal = false;
       }
     }
 
-    const int size = static_cast<int>(roots.size() + interior.size());
-    if (size < bestSize)
-      return;
-    if (size > bestSize)
+    if (legal)
     {
-      bestSize = size;
-      maximumCuts.clear();
+      Cut sortedRoots = roots;
+      std::sort(sortedRoots.begin(), sortedRoots.end());
+      std::sort(interior.begin(), interior.end());
+      maximumCuts.push_back({std::move(sortedRoots), leaves, std::move(interior)});
     }
-    std::sort(interior.begin(), interior.end());
-    maximumCuts.push_back({roots, leaves, interior});
+    return legal || (roots.size() < static_cast<std::size_t>(l) && nextIndex < nodes.size());
   }
 
   Abc_Ntk_t *pNtk;
   int k;
   int l;
   std::vector<Lsv_KlCut> &maximumCuts;
-  int bestSize;
   CutTable cuts;
   Cut nodes;
   Cut roots;
   std::vector<char> isRoot;
-  std::set<Cut> seenLeaves;
+  // Stamps avoid clearing O(network size) arrays for each candidate/leaf DFS.
+  std::vector<std::size_t> leafMarks;
+  std::vector<std::size_t> visitedMarks;
+  std::vector<std::size_t> interiorMarks;
+  std::vector<std::size_t> piPathMarks;
+  std::vector<std::size_t> lastDescendant;
+  std::size_t candidateId;
+  std::size_t piPathId;
 };
 
 } // namespace
