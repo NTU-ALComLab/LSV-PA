@@ -30,6 +30,7 @@ def oracle(dot, k, l):
         pins.setdefault(int(dst), []).append((int(src), style == "dotted"))
     outputs = {int(i) for i in re.findall(r'Node(\d+) \[label = .*?shape = invtriangle', dot)}
     inputs = sorted(int(i) for i in re.findall(r'Node(\d+) \[label = .*?shape = triangle', dot))
+    constants = {int(i) for i in re.findall(r'Node(\d+) \[label = "Const1"', dot)}
     gates = set(pins) - outputs
     consumers = {g: {v for v, edges in pins.items() if any(i == g for i, _ in edges)}
                  for g in gates}
@@ -38,6 +39,8 @@ def oracle(dot, k, l):
     def paths(node):
         if node in inputs:
             return [(node,)]
+        if node in constants:
+            return []
         return [(node,) + tail for src, _ in pins[node] for tail in paths(src)]
 
     best, winners = 0, []
@@ -58,6 +61,8 @@ def oracle(dot, k, l):
                 winners.append((roots, leaves))
 
     def evaluate(node, values):
+        if node in constants:
+            return 1
         if node not in values:
             values[node] = int(all(evaluate(src, values) ^ inv for src, inv in pins[node]))
         return values[node]
@@ -102,7 +107,9 @@ def main():
     extra_po = fig.replace(".outputs z", ".outputs z ac")
     wide = (".model wide\n.inputs a b c d e f\n.outputs z y\n.names a b ab\n11 1\n"
             ".names c d cd\n11 1\n.names e f y\n11 1\n.names ab cd z\n11 1\n.end\n")
-    circuits = [fig, extra_po, wide] + [random_blif(i) for i in range(32)]
+    constant_po = fig.replace(".outputs z", ".outputs z one zero").replace(
+        ".end", ".names one\n1\n.names zero\n.end")
+    circuits = [fig, extra_po, wide, constant_po] + [random_blif(i) for i in range(32)]
     with tempfile.TemporaryDirectory() as directory:
         circuit = Path(directory, "test.blif")
         for case, blif in enumerate(circuits):
