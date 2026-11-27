@@ -2,6 +2,7 @@
 #include "base/main/main.h"
 #include "base/main/mainInt.h"
 #include "ext-lsv/lsvCut.h"
+#include "ext-lsv/lsvFlex.h"
 #include "ext-lsv/lsvKl.h"
 
 #include <cstdlib>
@@ -156,11 +157,20 @@ int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv) {
       return 1;
     }
     std::vector<Lsv_KlCut> cuts = Lsv_EnumerateKlCuts(pNtk, k, l, fAll);
+    std::vector<uint64_t> masks;
     for (const Lsv_KlCut& cut : cuts) {
+      if (!Lsv_ComputeFlexibility(pNtk, cut, masks)) {
+        Abc_Print(-1, "SAT solver failed on a KL cut.\n");
+        return 1;
+      }
+      // Format from the spec: "<v_1> ... <v_m>: <u_1> ... <u_n>: <F_0> ..."
       Lsv_PrintIds(cut.roots);
       printf(": ");
       Lsv_PrintIds(cut.leaves);
       printf(":");
+      for (uint64_t mask : masks) {
+        printf(" %llX", (unsigned long long)mask);
+      }
       if (fAll) {
         printf(" | size %d", cut.size);
       }
