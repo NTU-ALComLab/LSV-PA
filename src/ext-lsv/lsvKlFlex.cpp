@@ -5,11 +5,12 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <iterator>
-#include <map>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -22,8 +23,15 @@ bool Contains(const Ids& sorted, int id) {
   return std::binary_search(sorted.begin(), sorted.end(), id);
 }
 
+uint64_t Signature(const Ids& ids) {
+  uint64_t bits = 0;
+  for (int id : ids) bits |= uint64_t(1) << (id % 64);
+  return bits;
+}
+
 struct Cone {
   int root;
+  uint64_t signature;
   Ids leaves;
   Ids nodes;  // Root and interior, sorted by ID.
 };
@@ -42,10 +50,10 @@ class CutSearch {
  public:
   CutSearch(Abc_Ntk_t* network, int k, int l)
       : network_(network), k_(k), l_(l), inside_(Abc_NtkObjNumMax(network)),
-        byRoot_(inside_.size()) {}
+        byRoot_(inside_.size()), covered_(inside_.size()) {}
 
   bool Run() {
-    if (lsv::EnumerateCuts(network_, k_, [this](Abc_Obj_t* node, const lsv::CutList& cuts) {
+    if (lsv::EnumerateCuts(network_, k_, [this](Abc_Obj_t* node, lsv::CutList& cuts) {
           order.push_back(node);
           CollectCones(Abc_ObjId(node), cuts);
           return true;
@@ -57,11 +65,33 @@ class CutSearch {
     std::stable_sort(ranked_.begin(), ranked_.end(), [this](int a, int b) {
       return cones_[a].nodes.size() > cones_[b].nodes.size();
     });
+    for (auto& lists : byLeaf_) lists.resize(inside_.size());
+    rankOf_.resize(ranked_.size());
     for (int rank = 0; rank < static_cast<int>(ranked_.size()); ++rank) {
+      rankOf_[ranked_[rank]] = rank;
       const Cone& cone = cones_[ranked_[rank]];
       byCount_[cone.leaves.size()].push_back(rank);
+      for (int leaf : cone.leaves) byLeaf_[cone.leaves.size()][leaf].push_back(rank);
     }
-    Search({}, 0);
+    // Seed a safe lower bound before exploring combinations on large graphs.
+    for (int index : ranked_) {
+      const Cone& cone = cones_[index];
+      int required = 0;
+      for (int id : cone.nodes) {
+        Abc_Obj_t* fanout;
+        int i;
+        bool exposed = id == cone.root;
+        Abc_ObjForEachFanout(Abc_NtkObj(network_, id), fanout, i)
+          if (!Contains(cone.nodes, Abc_ObjId(fanout))) { exposed = true; break; }
+        if (exposed && ++required > l_) break;
+      }
+      if (required <= l_) { best_ = cone.nodes.size(); break; }
+    }
+    for (size_t rank = 0; rank < ranked_.size(); ++rank) {
+      const Cone& cone = cones_[ranked_[rank]];
+      if (cone.nodes.size() * l_ < best_) break;
+      Join(cone, {}, rank + 1, nullptr);
+    }
     return true;
   }
 
@@ -69,17 +99,22 @@ class CutSearch {
   std::vector<Region> winners;
 
  private:
-  void CollectCones(int root, const lsv::CutList& cuts) {
-    std::vector<Ids> boundaries;
-    for (const auto& cut : cuts) {
-      if (cut.leafCount == 1 && cut.leaves[0] == root) continue;
-      boundaries.emplace_back(cut.leaves, cut.leaves + cut.leafCount);
-    }
-    std::sort(boundaries.begin(), boundaries.end(), [](const Ids& a, const Ids& b) {
-      return a.size() < b.size();
+  void CollectCones(int root, lsv::CutList& cuts) {
+    // Every minimum-by-inclusion parent cut is a union of minimum child
+    // cuts: shrinking the child cuts can only shrink their union.
+    std::sort(cuts.begin(), cuts.end(), [](const lsv::LsvCut& a, const lsv::LsvCut& b) {
+      return a.leafCount < b.leafCount;
     });
-    for (Ids& leaves : boundaries) {
-      if (HasCutWithin(root, leaves)) continue;
+    size_t kept = 0;
+    for (const auto& cut : cuts) {
+      if (cut.leafCount == 1 && cut.leaves[0] == root) {
+        cuts[kept++] = cut;
+        continue;
+      }
+      Ids leaves(cut.leaves, cut.leaves + cut.leafCount);
+      uint64_t signature = Signature(leaves);
+      if (HasCutWithin(root, leaves, signature)) continue;
+      cuts[kept++] = cut;
       Ids nodes, pending{root};
       while (!pending.empty()) {
         int id = pending.back();
@@ -95,15 +130,17 @@ class CutSearch {
       for (int id : nodes) inside_[id] = false;
       std::sort(nodes.begin(), nodes.end());
       byRoot_[root].push_back(cones_.size());
-      cones_.push_back({root, std::move(leaves), std::move(nodes)});
+      cones_.push_back({root, signature, std::move(leaves), std::move(nodes)});
     }
+    cuts.resize(kept);
   }
 
-  bool HasCutWithin(int root, const Ids& leaves) const {
+  bool HasCutWithin(int root, const Ids& leaves, uint64_t signature) const {
     for (int index : byRoot_[root]) {
       const Ids& cut = cones_[index].leaves;
       if (cut.size() > leaves.size()) break;  // Stored by increasing size.
-      if (std::includes(leaves.begin(), leaves.end(), cut.begin(), cut.end())) return true;
+      if ((cones_[index].signature & ~signature) == 0 &&
+          std::includes(leaves.begin(), leaves.end(), cut.begin(), cut.end())) return true;
     }
     return false;
   }
@@ -131,7 +168,45 @@ class CutSearch {
     winners.push_back({leaves, std::move(required), std::move(optional)});
   }
 
-  void Join(const Cone& cone, const Ids& leaves, int next) {
+  // An escaping fanout can become internal only if one of its cuts fits
+  // the final leaf budget and uses no current body node as a leaf.
+  bool CanCover(int fanout, const Ids& leaves, uint64_t signature) const {
+    if (Contains(leaves, fanout)) return false;
+    for (int index : byRoot_[fanout]) {
+      const Cone& cone = cones_[index];
+      if (__builtin_popcountll(signature | cone.signature) > k_) continue;
+      size_t count = leaves.size();
+      bool fits = true;
+      for (int leaf : cone.leaves) {
+        if (inside_[leaf] || (!Contains(leaves, leaf) && ++count > static_cast<size_t>(k_))) {
+          fits = false;
+          break;
+        }
+      }
+      if (fits) return true;
+    }
+    return false;
+  }
+
+  int RemainingTops(const Ids& leaves) const {
+    int remaining = l_ - static_cast<int>(tops_.size());
+    const uint64_t signature = Signature(leaves);
+    for (int id : body_) {
+      if (std::find(tops_.begin(), tops_.end(), id) != tops_.end()) continue;
+      Abc_Obj_t* fanout;
+      int i;
+      Abc_ObjForEachFanout(Abc_NtkObj(network_, id), fanout, i) {
+        int other = Abc_ObjId(fanout);
+        if (!inside_[other] && !CanCover(other, leaves, signature)) {
+          if (--remaining == 0) return 0;
+          break;
+        }
+      }
+    }
+    return remaining;
+  }
+
+  void Join(const Cone& cone, const Ids& leaves, int next, const Ids* fixedRanks) {
     // Stop at exactly the same leaves after joining. Top roots must remain
     // incomparable within the region; nested roots are added at output time.
     if (inside_[cone.root]) return;
@@ -146,7 +221,8 @@ class CutSearch {
     // Every leaf is reached. It also needs a continuation to some PI that
     // avoids the other leaves (K3). A cut below it would block all such paths.
     if (!tops_.empty() && merged != leaves && merged != cone.leaves) {
-      for (int leaf : merged) if (HasCutWithin(leaf, merged)) return;
+      uint64_t signature = Signature(merged);
+      for (int leaf : merged) if (HasCutWithin(leaf, merged, signature)) return;
     }
 
     size_t before = body_.size();
@@ -159,7 +235,12 @@ class CutSearch {
     Record(merged);
     size_t remaining = l_ - tops_.size();
     if (remaining && body_.size() + remaining * cone.nodes.size() >= best_)
-      Search(merged, next);
+      remaining = RemainingTops(merged);
+    if (remaining && body_.size() + remaining * cone.nodes.size() >= best_) {
+      if (fixedRanks) ScanFixed(merged, next, *fixedRanks, remaining);
+      else if (static_cast<int>(merged.size()) == k_) SearchFixed(merged, next, remaining);
+      else Search(merged, next, remaining);
+    }
     tops_.pop_back();
     while (body_.size() > before) {
       inside_[body_.back()] = false;
@@ -167,57 +248,64 @@ class CutSearch {
     }
   }
 
-  // Enumerate fixed-cardinality subsets of at most six leaves.
-  template<class Visit>
-  static void Subsets(const Ids& leaves, int count, Visit visit) {
-    Ids subset;
-    subset.reserve(count);
-    auto choose = [&](auto& self, size_t first) -> void {
-      if (static_cast<int>(subset.size()) == count) {
-        visit(subset);
-        return;
-      }
-      size_t needed = count - subset.size();
-      for (size_t i = first; i + needed <= leaves.size(); ++i) {
-        subset.push_back(leaves[i]);
-        self(self, i + 1);
-        subset.pop_back();
-      }
-    };
-    choose(choose, 0);
+  void ScanFixed(const Ids& leaves, int first, const Ids& ranks, size_t remaining) {
+    for (auto it = std::lower_bound(ranks.begin(), ranks.end(), first); it != ranks.end(); ++it) {
+      const Cone& cone = cones_[ranked_[*it]];
+      if (body_.size() + remaining * cone.nodes.size() < best_) break;
+      Join(cone, leaves, *it + 1, &ranks);
+    }
   }
 
-  // A cone with s leaves must share at least s - freeLeaves boundary IDs.
-  // Build only the overlap indexes actually used during this search.
-  using Index = std::map<Ids, Ids>;
-  const Index& OverlapIndex(int count, int shared) {
-    Index& index = overlaps_[count][shared];
-    if (index.empty())
-      for (int rank : byCount_[count])
-        Subsets(cones_[ranked_[rank]].leaves, shared,
-                [&](const Ids& key) { index[key].push_back(rank); });
-    return index;
+  // With all k leaves committed, forward propagation gives a bound on the
+  // entire region and a local list of every root a completion could add.
+  void SearchFixed(const Ids& leaves, int first, size_t remaining) {
+    Ids queue = leaves;
+    for (int id : queue) covered_[id] = true;
+    int constant = Abc_ObjId(Abc_AigConst1(network_));
+    covered_[constant] = true;
+    queue.push_back(constant);
+    size_t seeds = queue.size();
+    for (size_t i = 0; i < queue.size(); ++i) {
+      Abc_Obj_t* fanout;
+      int j;
+      Abc_ObjForEachFanout(Abc_NtkObj(network_, queue[i]), fanout, j) {
+        int id = Abc_ObjId(fanout);
+        if (covered_[id] || !Abc_ObjIsNode(fanout)) continue;
+        if (covered_[Abc_ObjFaninId0(fanout)] && covered_[Abc_ObjFaninId1(fanout)]) {
+          covered_[id] = true;
+          queue.push_back(id);
+        }
+      }
+    }
+    for (int id : queue) covered_[id] = false;
+    if (queue.size() - seeds < best_) return;
+    Ids ranks;
+    for (size_t i = seeds; i < queue.size(); ++i) {
+      int root = queue[i];
+      if (inside_[root]) continue;
+      for (int index : byRoot_[root]) {
+        const Cone& cone = cones_[index];
+        if (rankOf_[index] >= first &&
+            std::includes(leaves.begin(), leaves.end(), cone.leaves.begin(), cone.leaves.end()))
+          ranks.push_back(rankOf_[index]);
+      }
+    }
+    std::sort(ranks.begin(), ranks.end());
+    ScanFixed(leaves, first, ranks, remaining);
   }
 
-  void Search(const Ids& leaves, int first) {
+  void Search(const Ids& leaves, int first, size_t freeRoots) {
     const int freeLeaves = k_ - static_cast<int>(leaves.size());
-    const size_t freeRoots = l_ - tops_.size();
-    auto scan = [&](const Ids& ranks, const Ids& key) {
+    const uint64_t signature = Signature(leaves);
+    auto scan = [&](const Ids& ranks, const Ids& anchors, size_t anchor) {
       for (auto it = std::lower_bound(ranks.begin(), ranks.end(), first); it != ranks.end(); ++it) {
         const Cone& cone = cones_[ranked_[*it]];
-        // Even disjoint cones no larger than this one cannot beat this bound.
         if (body_.size() + freeRoots * cone.nodes.size() < best_) break;
-        if (!key.empty() && key.size() < cone.leaves.size()) {
-          // A cone can match several keys. Use its first shared IDs only.
-          size_t j = 0;
-          for (int leaf : leaves) {
-            if (!Contains(cone.leaves, leaf)) continue;
-            if (key[j] != leaf) break;
-            if (++j == key.size()) break;
-          }
-          if (j < key.size()) continue;
-        }
-        Join(cone, leaves, *it + 1);
+        // Collisions only underestimate union size. Join checks actual IDs.
+        if (__builtin_popcountll(signature | cone.signature) > k_) continue;
+        auto earlier = std::find_if(anchors.begin(), anchors.begin() + anchor,
+                                    [&](int leaf) { return Contains(cone.leaves, leaf); });
+        if (earlier == anchors.begin() + anchor) Join(cone, leaves, *it + 1, nullptr);
       }
     };
     for (int count = 0; count <= k_; ++count) {
@@ -225,15 +313,19 @@ class CutSearch {
       if (ranks.empty() || ranks.back() < first) continue;
       if (body_.size() + freeRoots * cones_[ranked_[ranks.front()]].nodes.size() < best_) continue;
       if (count <= freeLeaves) {
-        scan(ranks, {});
-      } else {
-        int shared = count - freeLeaves;
-        const Index& index = OverlapIndex(count, shared);
-        Subsets(leaves, shared, [&](const Ids& key) {
-          auto found = index.find(key);
-          if (found != index.end()) scan(found->second, key);
-        });
+        scan(ranks, {}, 0);
+        continue;
       }
+      // At least (count - freeLeaves) IDs must be shared. Even after
+      // omitting one fewer than that many IDs, a match needs an anchor.
+      // Omit the longest posting lists and visit each match at its first anchor.
+      Ids anchors = leaves;
+      const auto& lists = byLeaf_[count];
+      std::sort(anchors.begin(), anchors.end(), [&](int a, int b) {
+        return lists[a].size() < lists[b].size();
+      });
+      anchors.resize(anchors.size() - (count - freeLeaves - 1));
+      for (size_t i = 0; i < anchors.size(); ++i) scan(lists[anchors[i]], anchors, i);
     }
   }
 
@@ -243,10 +335,54 @@ class CutSearch {
   std::vector<Cone> cones_;
   std::vector<Ids> byRoot_;
   Ids byCount_[lsv::kMaxCutLeaves + 1];
-  Index overlaps_[lsv::kMaxCutLeaves + 1][lsv::kMaxCutLeaves + 1];
-  Ids ranked_, tops_, body_;
+  std::vector<Ids> byLeaf_[lsv::kMaxCutLeaves + 1];
+  std::vector<char> covered_;
+  Ids ranked_, rankOf_, tops_, body_;
   size_t best_ = 0;
 };
+
+// Concrete PI patterns can disprove many (leaf value, forced root value)
+// pairs at once. Every surviving non-nominal pair still goes to SAT.
+void RemoveSimulatedMismatches(Abc_Ntk_t* network, const std::vector<Abc_Obj_t*>& order,
+                               const Ids& leaves, const Ids& roots, std::vector<unsigned>& masks) {
+  std::vector<uint64_t> original(Abc_NtkObjNumMax(network)), forced(original.size());
+  std::vector<int> rootBit(original.size(), -1);
+  for (size_t j = 0; j < roots.size(); ++j) rootBit[roots[j]] = roots.size() - 1 - j;
+  auto evaluate = [](const std::vector<uint64_t>& value, Abc_Obj_t* node) {
+    uint64_t a = value[Abc_ObjFaninId0(node)], b = value[Abc_ObjFaninId1(node)];
+    return (Abc_ObjFaninC0(node) ? ~a : a) & (Abc_ObjFaninC1(node) ? ~b : b);
+  };
+  std::mt19937_64 random(20261127);
+  original[Abc_ObjId(Abc_AigConst1(network))] = ~uint64_t(0);
+  for (int batch = 0; batch < 8; ++batch) {
+    Abc_Obj_t* port;
+    int i;
+    Abc_NtkForEachPi(network, port, i) original[Abc_ObjId(port)] = random();
+    for (Abc_Obj_t* node : order) original[Abc_ObjId(node)] = evaluate(original, node);
+    int rows[64] = {};
+    for (int leaf : leaves)
+      for (int lane = 0; lane < 64; ++lane)
+        rows[lane] = 2 * rows[lane] + ((original[leaf] >> lane) & 1);
+    forced = original;
+    for (int c = 0; c < (1 << roots.size()); ++c) {
+      for (Abc_Obj_t* node : order) {
+        int id = Abc_ObjId(node);
+        if (rootBit[id] < 0) forced[id] = evaluate(forced, node);
+        else forced[id] = ((c >> rootBit[id]) & 1) ? ~uint64_t(0) : 0;
+      }
+      uint64_t mismatch = 0;
+      Abc_NtkForEachPo(network, port, i) {
+        int driver = Abc_ObjFaninId0(port);
+        mismatch |= original[driver] ^ forced[driver];
+      }
+      while (mismatch) {
+        int lane = __builtin_ctzll(mismatch);
+        masks[rows[lane]] &= ~(1u << c);
+        mismatch &= mismatch - 1;
+      }
+    }
+  }
+}
 
 // Encode both circuits directly in ABC's incremental SAT solver. Original
 // object IDs are SAT variables; the forced copy shares everything outside
@@ -287,11 +423,21 @@ bool PrintFlex(Abc_Ntk_t* network, const std::vector<Abc_Obj_t*>& order,
   std::vector<unsigned> masks(1u << leaves.size(), allAllowed);
   if (!differences.empty() && sat_solver_addclause(sat, differences.data(),
                                                    differences.data() + differences.size())) {
+    lsv::LsvCut cut;
+    cut.leafCount = leaves.size();
+    std::copy(leaves.begin(), leaves.end(), cut.leaves);
+    std::vector<uint64_t> truth(roots.size());
+    for (size_t j = 0; j < roots.size(); ++j)
+      if (!lsv::EvaluateTruthTable(Abc_NtkObj(network, roots[j]), cut, truth[j])) return false;
+    RemoveSimulatedMismatches(network, order, leaves, roots, masks);
     std::vector<lit> assumptions(leaves.size() + roots.size());
     for (unsigned u = 0; u < masks.size(); ++u) {
+      int nominal = 0;
+      for (uint64_t table : truth) nominal = 2 * nominal + ((table >> u) & 1);
       for (size_t j = 0; j < leaves.size(); ++j)
         assumptions[j] = toLitCond(leaves[j], !((u >> (leaves.size() - 1 - j)) & 1));
       for (int c = 0; c < rootValues; ++c) {
+        if (c == nominal || !(masks[u] & (1u << c))) continue;
         for (size_t j = 0; j < roots.size(); ++j)
           assumptions[leaves.size() + j] =
               toLitCond(forced[roots[j]], !((c >> (roots.size() - 1 - j)) & 1));

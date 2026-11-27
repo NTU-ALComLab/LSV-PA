@@ -204,8 +204,10 @@ uint64_t TruthMask(int leafCount) {
   return (uint64_t(1) << assignmentCount) - 1;
 }
 
+}  // namespace
+
 // Treat leaves as independent inputs, even when they are internal AND nodes.
-bool EvaluateTruthTable(Abc_Obj_t* root, const LsvCut& cut, uint64_t& table) {
+bool lsv::EvaluateTruthTable(Abc_Obj_t* root, const LsvCut& cut, uint64_t& table) {
   std::unordered_map<int, uint64_t> truthByNode;
 
   // The smallest leaf ID uses the most significant assignment digit.
@@ -249,6 +251,8 @@ bool EvaluateTruthTable(Abc_Obj_t* root, const LsvCut& cut, uint64_t& table) {
   table = truthByNode.at(Abc_ObjId(root)) & TruthMask(cut.leafCount);
   return true;
 }
+
+namespace {
 
 // Same cone evaluation as above, with one CUDD reference per cached value.
 bool EvaluateBddSize(DdManager* manager, Abc_Obj_t* root, const LsvCut& cut,
