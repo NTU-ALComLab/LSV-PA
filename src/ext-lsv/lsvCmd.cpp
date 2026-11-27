@@ -123,12 +123,16 @@ static void Lsv_PrintIds(const std::vector<int>& ids) {
 
 int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv) {
   int fAll = 0;
+  int fVerbose = 0;
   int c;
   Extra_UtilGetoptReset();
-  while ((c = Extra_UtilGetopt(argc, argv, "ah")) != EOF) {
+  while ((c = Extra_UtilGetopt(argc, argv, "avh")) != EOF) {
     switch (c) {
       case 'a':
         fAll ^= 1;
+        break;
+      case 'v':
+        fVerbose ^= 1;
         break;
       default:
         goto usage;
@@ -156,7 +160,15 @@ int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv) {
       Abc_Print(-1, "Network is not structurally hashed. Run strash first.\n");
       return 1;
     }
-    std::vector<Lsv_KlCut> cuts = Lsv_EnumerateKlCuts(pNtk, k, l, fAll);
+    Lsv_KlStats stats;
+    std::vector<Lsv_KlCut> cuts =
+        Lsv_EnumerateKlCuts(pNtk, k, l, fAll, fVerbose ? &stats : nullptr);
+    if (fVerbose) {
+      printf("[kl] search: %lld candidates, %lld KL cuts, %zu printed, %.2f s\n",
+             stats.nCandidates, stats.nValid, cuts.size(),
+             stats.searchSeconds);
+    }
+    abctime clkFlex = Abc_Clock();
     std::vector<uint64_t> masks;
     for (const Lsv_KlCut& cut : cuts) {
       if (!Lsv_ComputeFlexibility(pNtk, cut, masks)) {
@@ -176,14 +188,19 @@ int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv) {
       }
       printf("\n");
     }
+    if (fVerbose) {
+      printf("[kl] flexibility: %.2f s\n",
+             1.0 * (Abc_Clock() - clkFlex) / CLOCKS_PER_SEC);
+    }
     return 0;
   }
 
 usage:
-  Abc_Print(-2, "usage: lsv_kl_flex [-ah] <k> <l>\n");
+  Abc_Print(-2, "usage: lsv_kl_flex [-avh] <k> <l>\n");
   Abc_Print(-2, "\t        prints the maximum KL cuts (|U| <= k, |V| <= l)\n");
   Abc_Print(-2, "\t        and their flexibility\n");
   Abc_Print(-2, "\t-a    : print every KL cut with its size (debug)\n");
+  Abc_Print(-2, "\t-v    : print timing and counters (debug)\n");
   Abc_Print(-2, "\t-h    : print the command usage\n");
   return 1;
 }

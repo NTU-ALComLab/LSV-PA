@@ -18,13 +18,31 @@ namespace {
 // leaves by construction, and u -> PI avoids them by K3). The PA1 merge
 // enumeration produces every irredundant cut with at most k leaves, so every
 // KL cut is reachable as such a union.
+//
+// Pruning (maximum mode only): the nodes a traversal from v_i visits avoid
+// U, hence avoid v_i's chosen cut C_i, so they lie in cone(v_i, C_i), the AND
+// nodes reachable from v_i without entering C_i. Thus
+//   size(U, V) = |V| + |interior| <= sum_i |cone(v_i, C_i)|.
+// Roots are tried in decreasing order of their largest cone and cuts in
+// decreasing cone order, so a branch whose bound drops strictly below the
+// best size found so far can be cut off together with all later siblings.
+// Strict comparison keeps every cut that ties with the final maximum.
 class KlEnumerator {
  public:
-  KlEnumerator(Abc_Ntk_t* pNtk, int k, int l, int fAll)
-      : pNtk_(pNtk), k_(k), l_(l), fAll_(fAll) {}
+  KlEnumerator(Abc_Ntk_t* pNtk, int k, int l, int fAll, Lsv_KlStats* pStats)
+      : pNtk_(pNtk), k_(k), l_(l), fAll_(fAll), pStats_(pStats) {}
 
   std::vector<Lsv_KlCut> Run() {
+    abctime clk = Abc_Clock();
     Lsv_EnumerateLeaves(pNtk_, k_, cuts_);
+    if (pStats_) {
+      for (const auto& nodeCuts : cuts_) pStats_->nCuts += nodeCuts.size();
+      pStats_->cutSeconds = 1.0 * (Abc_Clock() - clk) / CLOCKS_PER_SEC;
+      printf("[kl] cut enumeration: %lld cuts, %.2f s\n", pStats_->nCuts,
+             pStats_->cutSeconds);
+      fflush(stdout);
+    }
+    clk = Abc_Clock();
     const int nObjs = Abc_NtkObjNumMax(pNtk_);
     inU_.assign(nObjs, 0);
     inV_.assign(nObjs, 0);
@@ -32,16 +50,16 @@ class KlEnumerator {
     hit_.assign(nObjs, 0);
     seen_.assign(nObjs, 0);
 
-    Abc_Obj_t* pObj;
-    int i;
-    Abc_AigForEachAnd(pNtk_, pObj, i) { ands_.push_back(Abc_ObjId(pObj)); }
-    std::sort(ands_.begin(), ands_.end());
-
+    PrepareRoots();
     leafStack_.assign(1, std::vector<int>());
-    Grow(0);
+    Grow(0, 0);
+    if (pStats_) {
+      pStats_->searchSeconds = 1.0 * (Abc_Clock() - clk) / CLOCKS_PER_SEC;
+    }
 
     std::vector<Lsv_KlCut> out;
     out.reserve(found_.size());
+    // found_ is keyed by sorted (roots, leaves), so the output is sorted.
     for (const auto& entry : found_) {
       out.push_back({entry.first.first, entry.first.second, entry.second});
     }
@@ -52,25 +70,95 @@ class KlEnumerator {
   // Unique stamp values let the mark arrays be reused without clearing.
   uint64_t NewStamp() { return ++stamp_; }
 
-  // Add roots in ascending id order so each root set is built once.
-  void Grow(size_t start) {
-    if (!roots_.empty()) {
+  // Candidate roots and their non-trivial cuts, largest cone first.
+  void PrepareRoots() {
+    std::vector<int> maxCone(Abc_NtkObjNumMax(pNtk_), 0);
+    rootCuts_.assign(Abc_NtkObjNumMax(pNtk_), {});
+    Abc_Obj_t* pObj;
+    int i;
+    Abc_AigForEachAnd(pNtk_, pObj, i) {
+      const int v = Abc_ObjId(pObj);
+      std::vector<std::pair<int, const std::vector<int>*>>& list = rootCuts_[v];
+      for (const std::vector<int>& cut : cuts_[v]) {
+        if (cut.size() == 1 && cut[0] == v) {
+          continue;  // trivial cut: v cannot be its own leaf
+        }
+        list.push_back({ConeSize(v, cut), &cut});
+      }
+      if (list.empty()) {
+        continue;
+      }
+      std::stable_sort(list.begin(), list.end(),
+                       [](const auto& a, const auto& b) { return a.first > b.first; });
+      maxCone[v] = list[0].first;
+      order_.push_back(v);
+    }
+    std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) {
+      return maxCone[a] != maxCone[b] ? maxCone[a] > maxCone[b] : a < b;
+    });
+    for (int v : order_) orderMaxCone_.push_back(maxCone[v]);
+    if (pStats_ && !order_.empty()) {
+      const size_t n = orderMaxCone_.size();
+      printf("[kl] max cone per root: max %d, p99 %d, p90 %d, median %d\n",
+             orderMaxCone_[0], orderMaxCone_[n / 100], orderMaxCone_[n / 10],
+             orderMaxCone_[n / 2]);
+      fflush(stdout);
+    }
+  }
+
+  // Number of AND nodes reachable from v without entering cut (v included).
+  int ConeSize(int v, const std::vector<int>& cut) {
+    const uint64_t sCut = NewStamp();
+    for (int u : cut) inU_[u] = sCut;
+    const uint64_t sSeen = NewStamp();
+    int count = 0;
+    std::vector<int> stack = {v};
+    while (!stack.empty()) {
+      const int id = stack.back();
+      stack.pop_back();
+      if (inU_[id] == sCut || seen_[id] == sSeen) {
+        continue;
+      }
+      seen_[id] = sSeen;
+      Abc_Obj_t* pObj = Abc_NtkObj(pNtk_, id);
+      if (!Abc_AigNodeIsAnd(pObj)) {
+        continue;
+      }
+      count++;
+      stack.push_back(Abc_ObjFaninId0(pObj));
+      stack.push_back(Abc_ObjFaninId1(pObj));
+    }
+    return count;
+  }
+
+  // Roots are added in order_ position order, so each root set is built
+  // once. coneSum bounds the size of any cut with the current roots; the
+  // bound arithmetic is 64-bit so huge cones cannot overflow it.
+  void Grow(size_t start, int64_t coneSum) {
+    if (!roots_.empty() && (fAll_ || coneSum >= best_)) {
       Check();
     }
-    if ((int)roots_.size() == l_) {
+    const int slots = l_ - (int)roots_.size();
+    if (slots == 0) {
       return;
     }
     // Copy: leafStack_ grows below, which may move its elements.
     const std::vector<int> leaves = leafStack_.back();
-    for (size_t i = start; i < ands_.size(); i++) {
-      const int v = ands_[i];
+    for (size_t i = start; i < order_.size(); i++) {
+      if (!fAll_ && coneSum + (int64_t)slots * orderMaxCone_[i] < best_) {
+        break;  // later roots have no larger cones
+      }
+      const int v = order_[i];
       // Leaves only grow, so a root that is already a leaf stays invalid.
       if (std::binary_search(leaves.begin(), leaves.end(), v)) {
         continue;
       }
-      for (const std::vector<int>& cut : cuts_[v]) {
-        if (cut.size() == 1 && cut[0] == v) {
-          continue;  // trivial cut: v cannot be its own leaf
+      const int nextMax = i + 1 < order_.size() ? orderMaxCone_[i + 1] : 0;
+      for (const auto& entry : rootCuts_[v]) {
+        const int cone = entry.first;
+        const std::vector<int>& cut = *entry.second;
+        if (!fAll_ && coneSum + cone + (int64_t)(slots - 1) * nextMax < best_) {
+          break;  // later cuts of v have no larger cones
         }
         if (HitsRoot(cut)) {
           continue;
@@ -84,7 +172,7 @@ class KlEnumerator {
         }
         roots_.push_back(v);
         leafStack_.push_back(std::move(merged));
-        Grow(i + 1);
+        Grow(i + 1, coneSum + cone);
         leafStack_.pop_back();
         roots_.pop_back();
       }
@@ -103,8 +191,17 @@ class KlEnumerator {
   void Check() {
     const std::vector<int>& leaves = leafStack_.back();
     int size = 0;
+    if (pStats_) pStats_->nCandidates++;
     if (!Verify(leaves, &size)) {
       return;
+    }
+    if (pStats_) {
+      pStats_->nValid++;
+      if (size > best_ && !fAll_) {
+        printf("[kl] best size %d after %lld candidates\n", size,
+               pStats_->nCandidates);
+        fflush(stdout);
+      }
     }
     if (!fAll_) {
       if (size < best_) {
@@ -115,7 +212,9 @@ class KlEnumerator {
         found_.clear();
       }
     }
-    found_.emplace(std::make_pair(roots_, leaves), size);
+    std::vector<int> sortedRoots = roots_;
+    std::sort(sortedRoots.begin(), sortedRoots.end());
+    found_.emplace(std::make_pair(std::move(sortedRoots), leaves), size);
   }
 
   // Checks (K2)-(K4) for (leaves, roots_); (K1) holds by construction.
@@ -214,8 +313,12 @@ class KlEnumerator {
   int k_;
   int l_;
   int fAll_;
+  Lsv_KlStats* pStats_;
   std::vector<std::vector<std::vector<int>>> cuts_;
-  std::vector<int> ands_;
+  // rootCuts_[v]: (cone size, cut) for every non-trivial cut, largest first.
+  std::vector<std::vector<std::pair<int, const std::vector<int>*>>> rootCuts_;
+  std::vector<int> order_;         // candidate roots, largest max cone first
+  std::vector<int> orderMaxCone_;  // largest cone of order_[i]
   std::vector<int> roots_;
   std::vector<std::vector<int>> leafStack_;  // leafStack_[d]: union after d roots
   // 64-bit stamps: billions of candidates must not wrap around.
@@ -228,7 +331,7 @@ class KlEnumerator {
 }  // namespace
 
 std::vector<Lsv_KlCut> Lsv_EnumerateKlCuts(Abc_Ntk_t* pNtk, int k, int l,
-                                           int fAll) {
-  KlEnumerator enumerator(pNtk, k, l, fAll);
+                                           int fAll, Lsv_KlStats* pStats) {
+  KlEnumerator enumerator(pNtk, k, l, fAll, pStats);
   return enumerator.Run();
 }
