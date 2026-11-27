@@ -1,5 +1,5 @@
 // several parts of this assingment is helped by codex
-#include "base/abc/abc.h"
+#include "lsvCut.h"
 #include "base/main/main.h"
 #include "base/main/mainInt.h"
 #include "bdd/cudd/cudd.h"
@@ -14,15 +14,7 @@
 
 namespace {
 
-constexpr int kMaxCutLeaves = 6;  // 2^6 assignments fit in one uint64_t.
-
-// Only the first leafCount entries are used, in ascending node-ID order.
-struct LsvCut {
-  int leafCount = 0;
-  int leaves[kMaxCutLeaves] = {};
-};
-
-using CutList = std::vector<LsvCut>;
+using namespace lsv;
 
 struct CutEqual {
   bool operator()(const LsvCut& a, const LsvCut& b) const {
@@ -135,19 +127,18 @@ bool BuildTopologicalOrder(Abc_Ntk_t* network, std::vector<Abc_Obj_t*>& order) {
   return true;
 }
 
-using CutPrinter = bool (*)(Abc_Obj_t*, const CutList&, DdManager*);
-
 void ReleaseCutList(CutList& cuts) {
   // clear() retains capacity; swapping with an empty list frees it.
   CutList empty;
   cuts.swap(empty);
 }
 
+}  // namespace
+
 //   cuts(input) = {{input}}, cuts(constant 1) = {empty set}
 //   cuts(node) = {{node}} union {a union b: a,b are fanin cuts, |a union b| <= k}
 // Keep distinct supersets produced by reconvergence; remove only duplicates.
-int EnumerateCuts(Abc_Ntk_t* network, int maxLeaves, CutPrinter printCuts,
-                  DdManager* bddManager) {
+int lsv::EnumerateCuts(Abc_Ntk_t* network, int maxLeaves, const CutVisitor& visit) {
   std::vector<Abc_Obj_t*> order;
   if (!BuildTopologicalOrder(network, order)) return 1;
   int objectCount = Abc_NtkObjNumMax(network);
@@ -182,7 +173,7 @@ int EnumerateCuts(Abc_Ntk_t* network, int maxLeaves, CutPrinter printCuts,
       }
     }
 
-    if (!printCuts(node, nodeCuts, bddManager)) return 1;
+    if (!visit(node, nodeCuts)) return 1;
 
     // Free cut lists after their last use. Evaluation reads the AIG itself.
     for (int edge = 0; edge < 2; ++edge) {
@@ -194,6 +185,8 @@ int EnumerateCuts(Abc_Ntk_t* network, int maxLeaves, CutPrinter printCuts,
   }
   return 0;
 }
+
+namespace {
 
 // Table bit i contains binary digit d of assignment index i.
 constexpr uint64_t kVariableTruthTables[kMaxCutLeaves] = {
@@ -326,7 +319,7 @@ void PrintPrefix(Abc_Obj_t* node, const LsvCut& cut) {
   std::printf(": ");
 }
 
-bool PrintTruthTables(Abc_Obj_t* node, const CutList& cuts, DdManager*) {
+bool PrintTruthTables(Abc_Obj_t* node, const CutList& cuts) {
   for (const LsvCut& cut : cuts) {
     uint64_t table;
     if (!EvaluateTruthTable(node, cut, table)) return false;
@@ -386,7 +379,7 @@ int Lsv_CommandCutTt(Abc_Frame_t* frame, int argc, char** argv) {
   int k = ParseArguments(frame, argc, argv, network);
   if (k < 0) PrintUsage("lsv_cut_tt", "its hexadecimal truth table");
   if (k <= 0) return 1;
-  return EnumerateCuts(network, k, PrintTruthTables, nullptr);
+  return EnumerateCuts(network, k, PrintTruthTables);
 }
 
 // 4.2: enumerate cuts and print BDD sizes.
@@ -402,7 +395,9 @@ int Lsv_CommandCutBddSize(Abc_Frame_t* frame, int argc, char** argv) {
   }
   // Keep ascending leaf-ID order; reordering can change the BDD size.
   Cudd_AutodynDisable(manager);
-  int result = EnumerateCuts(network, k, PrintBddSizes, manager);
+  int result = EnumerateCuts(network, k, [manager](Abc_Obj_t* node, const CutList& cuts) {
+    return PrintBddSizes(node, cuts, manager);
+  });
   if (Cudd_CheckZeroRef(manager) != 0) {
     Abc_Print(-1, "Unreleased temporary BDD references.\n");
     result = 1;
