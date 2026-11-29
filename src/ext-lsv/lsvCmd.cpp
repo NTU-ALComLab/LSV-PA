@@ -11,12 +11,15 @@
 #include <unordered_set>
 #include <vector>
 
+static int Lsv_CommandKlFlex(Abc_Frame_t*, int, char**);
+
 static int Lsv_CommandPrintNodes(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandLsv(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutTt(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutBddSize(Abc_Frame_t* pAbc, int argc, char** argv);
 
 void init(Abc_Frame_t* pAbc) {
+  Cmd_CommandAdd(pAbc, "LSV", "lsv_kl_flex", Lsv_CommandKlFlex, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_print_nodes", Lsv_CommandPrintNodes, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv", Lsv_CommandLsv, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_tt", Lsv_CommandCutTt, 0);
@@ -476,3 +479,5 @@ int Lsv_CommandLsv(Abc_Frame_t* pAbc, int argc, char** argv) {
   Abc_Print(-2, "       lsv cut bddsize <k>\n");
   return 1;
 }
+
+#include "lsvKlFlex.h"
