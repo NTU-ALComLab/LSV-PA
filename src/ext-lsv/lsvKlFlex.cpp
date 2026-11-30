@@ -248,41 +248,59 @@ class KlChecker {
 // Enumerating maximum KL cuts
 // ---------------------------------------------------------------------------
 //
-// For a KL cut (U, V), let R_v be the leaves that root v reaches without
-// passing another leaf. R_v is a minimal cut of v: a leaf u in R_v is reached
-// from v avoiding the other leaves, and by (K3) continues to a PI avoiding
-// them, so no proper subset of R_v cuts v. Hence U is the union of one
-// minimal (non-trivial) cut per root, and only minimal cuts are enumerated.
+// Let S = V + I(U, V) be the nodes inside a KL cut. U consists of the fanins
+// of S outside S, and by (K4) every output of S (a node that has a fanout
+// outside S, drives a PO, or has no fanout) is a root. Every node of S reaches
+// an output inside S, so S is determined by its outputs and U, and any other
+// nodes of S may be added as roots without changing U or the size. Hence:
 //
-// Every pair (root, minimal cut) is an item whose volume is the number of
-// nodes from the root down to the cut. The size of a KL cut is at most the
-// sum of the volumes of its items, and adding roots never enlarges the cone
-// of the existing roots (the leaf set only grows). Items are sorted by
-// decreasing volume and combined by branch and bound on this upper bound.
-// An item with t leaves fits next to the current leaves U only if it shares
-// at least r = t + |U| - k of them. If r <= 0 all items with t leaves are
-// scanned; otherwise, by pigeonhole, it suffices to scan the items containing
-// one of the |U| - r + 1 leaves of U with the shortest item lists.
+//  1. Enumerate the connected sets S with at most k leaves and l outputs. S is
+//     the union of the cones of its outputs. The leaves that an output v
+//     reaches first form a minimal cut of v (by (K3)), so only minimal cuts
+//     ("items") are needed. Starting from the output with the largest item,
+//     pick a node w of the current set whose fanout f is outside the set:
+//     either w is an output, or f belongs to the cone of a further output. If
+//     f is a PO, or if no cut of f fits to the leaves of the current set, w
+//     must be an output.
+//  2. A general S is a union of connected sets ("pieces") with disjoint nodes;
+//     both the sizes and the numbers of outputs add up. Combine pieces by
+//     branch and bound, in order of decreasing size.
+//  3. Add up to l - |outputs| other nodes of S as roots in all ways.
+//
+// Pieces are enumerated by their number of outputs L = 1..l, and those that
+// cannot reach the best known size with l - L more outputs are dropped.
 
 struct Item {
   int root;
-  int vol;
+  int vol;  // Number of nodes from the root down to the cut.
+  Cut cut;
+};
+
+struct Piece {
+  int size, nOuts;
+  int outs[4];
   Cut cut;
 };
 
 class KlEnumerator {
  public:
   KlEnumerator(Abc_Ntk_t* pNtk, int k, int l)
-      : pNtk_(pNtk), k_(k), l_(l), checker_(pNtk) {
+      : pNtk_(pNtk), k_(k), l_(l), checker_(pNtk),
+        rank_(Abc_NtkObjNumMax(pNtk), -1), inS_(Abc_NtkObjNumMax(pNtk)),
+        visit_(Abc_NtkObjNumMax(pNtk)) {
     EnumerateItems();
-    for (int d = 0; d < l_; ++d) seen_.emplace_back(items_.size() + 1);
   }
 
   std::vector<KlCut> Run() {
-    std::vector<int> V;
-    Cut U;
-    Extend(0, -1, V, U, 0);
-    return std::vector<KlCut>(maxCuts_.begin(), maxCuts_.end());
+    for (int L = 1; L <= l_; ++L) {
+      // Also raises the best known size, which prunes the enumeration. A
+      // piece with l outputs is never combined, so the last call is complete.
+      if (L > 1) CombinePieces();
+      EnumeratePieces(L);
+    }
+    std::set<KlCut> cuts;
+    for (const KlCut& cut : maxSets_) AddExtraRoots(cut, cuts);
+    return std::vector<KlCut>(cuts.begin(), cuts.end());
   }
 
  private:
@@ -295,69 +313,323 @@ class KlEnumerator {
     Abc_NtkForEachCi(pNtk_, pObj, i)
       cuts[Abc_ObjId(pObj)].push_back(UnitCut(Abc_ObjId(pObj)));
 
-    std::vector<Abc_Obj_t*> topo;
     Vec_Ptr_t* vNodes = Abc_NtkDfs(pNtk_, 1);  // Fanins before fanouts.
-    Vec_PtrForEachEntry(Abc_Obj_t*, vNodes, pObj, i) topo.push_back(pObj);
+    Vec_PtrForEachEntry(Abc_Obj_t*, vNodes, pObj, i) {
+      rank_[Abc_ObjId(pObj)] = (int)topo_.size();
+      topo_.push_back(pObj);
+    }
     Vec_PtrFree(vNodes);
-    checker_.ComputeDistances(topo);
+    checker_.ComputeDistances(topo_);
 
-    for (Abc_Obj_t* pObj : topo) {
-      int id = Abc_ObjId(pObj);
+    byLeaf_.resize(nObjs);
+    for (Abc_Obj_t* p : topo_) {
+      int id = Abc_ObjId(p);
       std::vector<Cut>& list = cuts[id];
-      for (const Cut& a : cuts[Abc_ObjFaninId0(pObj)])
-        for (const Cut& b : cuts[Abc_ObjFaninId1(pObj)]) {
+      for (const Cut& a : cuts[Abc_ObjFaninId0(p)])
+        for (const Cut& b : cuts[Abc_ObjFaninId1(p)]) {
           Cut m;
           if (CutMerge(a, b, k_, m)) AddCut(list, m);
         }
+      firstItem_.push_back((int)items_.size());
       for (const Cut& c : list) {
         int vol = checker_.ConeSize(id, c);
         assert(vol > 0);
+        for (int j = 0; j < c.n; ++j)
+          byLeaf_[c.leaf[j]].push_back((int)items_.size());
         items_.push_back(Item{id, vol, c});
       }
       list.push_back(UnitCut(id));  // Only used by the fanouts.
     }
+    firstItem_.push_back((int)items_.size());
+    for (int p = 0; p < (int)items_.size(); ++p) byVol_.push_back(p);
+    std::stable_sort(byVol_.begin(), byVol_.end(), [this](int a, int b) {
+      return items_[a].vol > items_[b].vol;
+    });
+  }
 
-    std::sort(items_.begin(), items_.end(),
-              [](const Item& a, const Item& b) {
-                if (a.vol != b.vol) return a.vol > b.vol;
-                if (a.root != b.root) return a.root < b.root;
-                return std::lexicographical_compare(
-                    a.cut.leaf, a.cut.leaf + a.cut.n, b.cut.leaf,
-                    b.cut.leaf + b.cut.n);
-              });
-    bySize_.assign(kMaxLeaves + 1, std::vector<int>());
-    for (int t = 0; t <= kMaxLeaves; ++t)
-      byLeafSize_[t].assign(t >= 1 && t <= k_ ? nObjs : 0, std::vector<int>());
-    for (int p = 0; p < (int)items_.size(); ++p) {
-      const Cut& c = items_[p].cut;
-      for (int j = 0; j < c.n; ++j) byLeafSize_[c.n][c.leaf[j]].push_back(p);
-      bySize_[c.n].push_back(p);
+  // --- Step 1: connected sets with exactly L outputs ---
+
+  // Upper bound on the size added by pieces with r outputs in total, or -1
+  // if it is not known yet.
+  int RestBound(int r, int L) const {
+    if (r >= L) return r == 0 ? 0 : -1;
+    int bound = 0;
+    for (int o = 1; o <= r; ++o)
+      bound = std::max(bound, maxPiece_[o] + RestBound(r - o, L));
+    return bound;
+  }
+
+  void EnumeratePieces(int L) {
+    rest_ = RestBound(l_ - L, L);
+    nOuts_ = L;
+    // The start is the output with the largest item.
+    for (int p : byVol_) {
+      if (rest_ >= 0 && L * items_[p].vol + rest_ < best_) break;
+      startItem_ = p;
+      volLimit_ = items_[p].vol;
+      visited_.clear();
+      Grow(std::vector<int>(1, items_[p].root), items_[p].cut);
     }
   }
 
-  // Extends roots V (leaves U, actual size A) by items after position last.
+  // Whether item p comes after the start in byVol_.
+  bool IsAllowed(int p) const {
+    return items_[p].vol != volLimit_ ? items_[p].vol < volLimit_
+                                      : p > startItem_;
+  }
+
+  // Collects the nodes from id down to U, marked in the given marks.
+  void Collect(int id, const Cut& U, Marks& marks, std::vector<int>& nodes) {
+    size_t pos = nodes.size();
+    if (!marks.TestAndSet(id)) nodes.push_back(id);
+    for (; pos < nodes.size(); ++pos) {
+      Abc_Obj_t* p = Abc_NtkObj(pNtk_, nodes[pos]);
+      int fanins[2] = {Abc_ObjFaninId0(p), Abc_ObjFaninId1(p)};
+      for (int f : fanins)
+        if (rank_[f] >= 0 && !CutHas(U, f) && !marks.TestAndSet(f))
+          nodes.push_back(f);
+    }
+  }
+
+  // The leaves that node id of the current set reaches first.
+  Cut LeavesOf(int id, const Cut& U) {
+    visit_.Next();
+    std::vector<int> nodes;
+    Collect(id, U, visit_, nodes);
+    std::vector<int> leaves;
+    for (int w : nodes) {
+      Abc_Obj_t* p = Abc_NtkObj(pNtk_, w);
+      int fanins[2] = {Abc_ObjFaninId0(p), Abc_ObjFaninId1(p)};
+      for (int f : fanins)
+        if (CutHas(U, f)) leaves.push_back(f);
+    }
+    std::sort(leaves.begin(), leaves.end());
+    leaves.erase(std::unique(leaves.begin(), leaves.end()), leaves.end());
+    Cut c;
+    c.n = (int)leaves.size();
+    for (int i = 0; i < c.n; ++i) {
+      c.leaf[i] = leaves[i];
+      c.sig |= LeafSig(leaves[i]);
+    }
+    return c;
+  }
+
+  // Whether the set (marked in inS_, leaves U) has w as an output.
+  bool IsOutput(int w) const {
+    Abc_Obj_t *p = Abc_NtkObj(pNtk_, w), *pFanout;
+    if (Abc_ObjFanoutNum(p) == 0) return true;
+    int j;
+    Abc_ObjForEachFanout(p, pFanout, j)
+      if (Abc_ObjIsCo(pFanout) || !inS_.Has(Abc_ObjId(pFanout))) return true;
+    return false;
+  }
+
+  // T: outputs chosen so far (sorted), U: their leaves.
+  void Grow(const std::vector<int>& T, const Cut& U) {
+    std::vector<int> key(T);
+    key.push_back(-1);
+    key.insert(key.end(), U.leaf, U.leaf + U.n);
+    if (!visited_.insert(key).second) return;
+
+    inS_.Next();
+    std::vector<int> nodes;
+    for (int t : T) Collect(t, U, inS_, nodes);
+    const int slots = nOuts_ - (int)T.size();
+    const int size = (int)nodes.size();
+    if (rest_ >= 0 && size + slots * volLimit_ + rest_ < best_) return;
+
+    // Nodes that must be outputs, and one open node with its fanout.
+    std::vector<int> forced;
+    int open = -1, openFanout = -1;
+    for (int w : nodes) {
+      if (std::find(T.begin(), T.end(), w) != T.end()) continue;
+      Abc_Obj_t* pFanout;
+      int j, outside = -1;
+      bool must = false;
+      Abc_ObjForEachFanout(Abc_NtkObj(pNtk_, w), pFanout, j) {
+        int f = Abc_ObjId(pFanout);
+        if (!Abc_ObjIsCo(pFanout) && inS_.Has(f)) continue;
+        // Leaves are outside for good.
+        if (Abc_ObjIsCo(pFanout) || CutHas(U, f)) {
+          must = true;
+          break;
+        }
+        if (slots > 0 && !CanContain(f, U)) {
+          must = true;
+          break;
+        }
+        outside = f;
+      }
+      if (must) {
+        forced.push_back(w);
+        if ((int)forced.size() > slots) return;
+      } else if (outside >= 0 && open < 0) {
+        open = w;
+        openFanout = outside;
+      }
+    }
+    if (!forced.empty()) {
+      std::vector<int> T2(T);
+      T2.insert(T2.end(), forced.begin(), forced.end());
+      std::sort(T2.begin(), T2.end());
+      Grow(T2, U);
+      return;
+    }
+    if (open >= 0) {
+      if (slots == 0) return;
+      std::vector<int> next;
+      FindItems(open, openFanout, U, size, slots, next);
+      std::vector<int> T2(T);
+      T2.push_back(open);
+      std::sort(T2.begin(), T2.end());
+      Grow(T2, U);
+      for (int p : next) Join(T, U, p);
+      return;
+    }
+    if (slots == 0) {
+      for (int t : T)
+        if (!IsOutput(t)) return;  // Found from its actual outputs instead.
+      AddPiece(T, U, size);
+      return;
+    }
+    // Closed: a larger connected set contains an outside fanout of some t.
+    std::vector<int> next;
+    for (int t : T) {
+      Abc_Obj_t* pFanout;
+      int j;
+      Abc_ObjForEachFanout(Abc_NtkObj(pNtk_, t), pFanout, j) {
+        int f = Abc_ObjId(pFanout);
+        if (!Abc_ObjIsCo(pFanout) && !inS_.Has(f) && !CutHas(U, f) &&
+            CanContain(f, U))
+          FindItems(t, f, U, size, slots, next);
+      }
+    }
+    std::sort(next.begin(), next.end());
+    next.erase(std::unique(next.begin(), next.end()), next.end());
+    for (int p : next) Join(T, U, p);
+  }
+
+  // Whether a set that extends the current one can contain f: the leaves f
+  // reaches first would form a minimal cut of f that fits to U.
+  bool CanContain(int f, const Cut& U) const {
+    for (int p = firstItem_[rank_[f]]; p < firstItem_[rank_[f] + 1]; ++p) {
+      const Cut& cut = items_[p].cut;
+      Cut merged;
+      if (!CutMerge(U, cut, k_, merged)) continue;
+      bool ok = true;
+      for (int i = 0; i < cut.n && ok; ++i) ok = !inS_.Has(cut.leaf[i]);
+      if (ok) return true;
+    }
+    return false;
+  }
+
+  // Items that fit to the current set (marked in inS_, leaves U) and whose
+  // cone contains the outside fanout f of node w of the set.
+  void FindItems(int w, int f, const Cut& U, int size, int slots,
+                 std::vector<int>& out) {
+    Cut need = LeavesOf(w, U);  // Every such item has these leaves.
+    const std::vector<int>* list = nullptr;
+    for (int i = 0; i < need.n; ++i)
+      if (!list || byLeaf_[need.leaf[i]].size() < list->size())
+        list = &byLeaf_[need.leaf[i]];
+    if (!list) return;
+    // Items are numbered by the rank of their roots.
+    auto it = std::lower_bound(list->begin(), list->end(),
+                               firstItem_[rank_[f]]);
+    for (; it != list->end(); ++it) {
+      const Item& item = items_[*it];
+      if (!IsAllowed(*it)) continue;
+      Cut merged;
+      if (!CutSubset(need, item.cut) || CutHas(U, item.root) ||
+          !CutMerge(U, item.cut, k_, merged))
+        continue;
+      bool ok = true;
+      for (int i = 0; i < item.cut.n && ok; ++i)
+        ok = !inS_.Has(item.cut.leaf[i]);
+      if (!ok) continue;
+      visit_.Next();
+      std::vector<int> cone;
+      Collect(item.root, item.cut, visit_, cone);
+      ok = visit_.Has(f);
+      for (int i = 0; i < U.n && ok; ++i) ok = !visit_.Has(U.leaf[i]);
+      if (!ok) continue;
+      int newSize = size;
+      for (int x : cone) newSize += !inS_.Has(x);
+      if (rest_ >= 0 &&
+          newSize + (slots - 1) * volLimit_ + rest_ < best_)
+        continue;
+      out.push_back(*it);
+    }
+  }
+
+  void Join(const std::vector<int>& T, const Cut& U, int p) {
+    Cut merged;
+    CutMerge(U, items_[p].cut, k_, merged);
+    std::vector<int> T2(T);
+    T2.push_back(items_[p].root);
+    std::sort(T2.begin(), T2.end());
+    Grow(T2, merged);
+  }
+
+  void AddPiece(const std::vector<int>& T, const Cut& U, int size) {
+    if (rest_ >= 0 && size + rest_ < best_) return;
+    bool valid;
+    int evaluated = checker_.Evaluate(T, U, 0, &valid);
+    if (!valid) return;
+    assert(evaluated == size);
+    (void)evaluated;
+    maxPiece_[nOuts_] = std::max(maxPiece_[nOuts_], size);
+    Record(T, U, size);
+    if (nOuts_ == l_) return;  // Cannot be combined.
+    Piece piece;
+    piece.size = size;
+    piece.nOuts = nOuts_;
+    std::copy(T.begin(), T.end(), piece.outs);
+    piece.cut = U;
+    pieces_.push_back(piece);
+  }
+
+  // --- Step 2: unions of pieces ---
+
+  void CombinePieces() {
+    for (int o = 1; o <= l_; ++o)
+      maxPiece_[o] = std::max(maxPiece_[o], maxPiece_[o - 1]);
+    std::stable_sort(
+        pieces_.begin(), pieces_.end(),
+        [](const Piece& a, const Piece& b) { return a.size > b.size; });
+    bySize_.assign(kMaxLeaves + 1, std::vector<int>());
+    byLeafSize_.assign(kMaxLeaves + 1, std::vector<std::vector<int>>(
+                                           Abc_NtkObjNumMax(pNtk_)));
+    for (int p = 0; p < (int)pieces_.size(); ++p) {
+      const Cut& c = pieces_[p].cut;
+      bySize_[c.n].push_back(p);
+      for (int j = 0; j < c.n; ++j) byLeafSize_[c.n][c.leaf[j]].push_back(p);
+    }
+    seen_.clear();
+    for (int d = 0; d < l_; ++d) seen_.emplace_back((int)pieces_.size() + 1);
+    std::vector<int> V;
+    Extend(0, -1, V, Cut(), 0);
+  }
+
+  // Adds pieces after position last to outputs V (leaves U, size A). A piece
+  // with t leaves fits next to U only if it shares at least r = t + |U| - k
+  // of them. If r <= 0 all pieces with t leaves are scanned; otherwise, by
+  // pigeonhole, it suffices to scan the pieces containing one of the
+  // |U| - r + 1 leaves of U with the shortest lists.
   void Extend(int depth, int last, std::vector<int>& V, const Cut& U, int A) {
-    const int slots = l_ - depth;
+    const int slots = l_ - (int)V.size();
+    if (slots == 0) return;
     Marks& seen = seen_[depth];
     seen.Next();
     auto scan = [&](const std::vector<int>& list) {
       for (auto it = std::upper_bound(list.begin(), list.end(), last);
            it != list.end(); ++it) {
-        int p = *it;
-        if (A + slots * items_[p].vol < best_) break;  // List is by volume.
-        if (seen.TestAndSet(p)) continue;
-        Choose(depth, p, V, U);
+        if (A + SumBound(slots, pieces_[*it].size) < best_) break;
+        if (!seen.TestAndSet(*it)) Choose(depth, *it, V, U, A);
       }
     };
-    if (depth == 0) {
-      for (int p = 0; p < (int)items_.size(); ++p) {
-        if (slots * items_[p].vol < best_) break;
-        Choose(depth, p, V, U);
-      }
-      return;
-    }
     for (int t = 1; t <= k_; ++t) {
-      int r = t + U.n - k_;  // Leaves an item of size t must share with U.
+      int r = t + U.n - k_;
       if (r <= 0) {
         scan(bySize_[t]);
         continue;
@@ -372,45 +644,105 @@ class KlEnumerator {
     }
   }
 
-  void Choose(int depth, int p, std::vector<int>& V, const Cut& U) {
-    const Item& item = items_[p];
-    // (K1) Roots are distinct and never leaves; this cannot be repaired by
-    // adding more roots, so the branch is cut.
-    if (std::find(V.begin(), V.end(), item.root) != V.end()) return;
-    if (CutHas(U, item.root)) return;
-    for (int v : V)
-      if (CutHas(item.cut, v)) return;
-    Cut merged;
-    if (!CutMerge(U, item.cut, k_, merged)) return;
+  // Largest total size of pieces with slots outputs, each of size <= limit.
+  int SumBound(int slots, int limit) const {
+    int bound = 0;
+    for (int o = 1; o <= slots; ++o)
+      bound = std::max(bound, std::min(limit, maxPiece_[o]) +
+                                  SumBound(slots - o, limit));
+    return bound;
+  }
 
-    V.push_back(item.root);
-    bool valid;
-    int size = checker_.Evaluate(V, merged, best_, &valid);
-    if (valid) Record(V, merged, size);
-    if (size >= 0 && depth + 1 < l_) Extend(depth + 1, p, V, merged, size);
-    V.pop_back();
+  void Choose(int depth, int p, std::vector<int>& V, const Cut& U, int A) {
+    const Piece& piece = pieces_[p];
+    const int slots = l_ - (int)V.size();
+    if (piece.nOuts > slots) return;
+    const int size = A + piece.size;
+    if (size + SumBound(slots - piece.nOuts, piece.size) < best_) return;
+    Cut merged;
+    if (!CutMerge(U, piece.cut, k_, merged)) return;
+    for (int i = 0; i < piece.nOuts; ++i)
+      if (CutHas(U, piece.outs[i]) ||
+          std::find(V.begin(), V.end(), piece.outs[i]) != V.end())
+        return;
+    for (int v : V)
+      if (CutHas(piece.cut, v)) return;
+    const size_t nOld = V.size();
+    V.insert(V.end(), piece.outs, piece.outs + piece.nOuts);
+    bool ok = true;
+    if (nOld > 0) {
+      // The size falls short if the pieces overlap or if one cuts through
+      // the other; then the union is not made of these pieces.
+      bool valid;
+      ok = checker_.Evaluate(V, merged, size, &valid) == size;
+      if (ok && valid) Record(V, merged, size);
+    }
+    if (ok) Extend(depth + 1, p, V, merged, size);
+    V.resize(nOld);
   }
 
   void Record(const std::vector<int>& V, const Cut& U, int size) {
+    if (size < best_) return;
     if (size > best_) {
       best_ = size;
-      maxCuts_.clear();
+      maxSets_.clear();
     }
     KlCut cut;
     cut.V = V;
     std::sort(cut.V.begin(), cut.V.end());
     cut.U.assign(U.leaf, U.leaf + U.n);
-    maxCuts_.insert(cut);
+    maxSets_.insert(cut);
+  }
+
+  // --- Step 3: further roots ---
+
+  void AddExtraRoots(const KlCut& cut, std::set<KlCut>& cuts) {
+    Cut U;
+    for (int u : cut.U) {
+      U.leaf[U.n++] = u;
+      U.sig |= LeafSig(u);
+    }
+    inS_.Next();
+    std::vector<int> nodes, others;
+    for (int v : cut.V) Collect(v, U, inS_, nodes);
+    for (int w : nodes)
+      if (!std::binary_search(cut.V.begin(), cut.V.end(), w))
+        others.push_back(w);
+    KlCut full = cut;
+    AddSubsets(others, 0, full, cuts);
+  }
+
+  void AddSubsets(const std::vector<int>& others, size_t from, KlCut& cut,
+                  std::set<KlCut>& cuts) {
+    KlCut sorted = cut;
+    std::sort(sorted.V.begin(), sorted.V.end());
+    cuts.insert(sorted);
+    if ((int)cut.V.size() == l_) return;
+    for (size_t i = from; i < others.size(); ++i) {
+      cut.V.push_back(others[i]);
+      AddSubsets(others, i + 1, cut, cuts);
+      cut.V.pop_back();
+    }
   }
 
   Abc_Ntk_t* pNtk_;
   int k_, l_, best_ = 1;  // Every KL cut has size at least 1.
   KlChecker checker_;
-  std::vector<Item> items_;
-  std::vector<std::vector<int>> bySize_;                     // [t] -> items
-  std::vector<std::vector<int>> byLeafSize_[kMaxLeaves + 1];  // [t][leaf]
-  std::vector<Marks> seen_;  // Items already tried, per depth.
-  std::set<KlCut> maxCuts_;
+  std::vector<Abc_Obj_t*> topo_;
+  std::vector<int> rank_;                 // Position in topo_; -1: not an AND.
+  std::vector<Item> items_;               // By rank of the root.
+  std::vector<int> firstItem_;            // [rank] -> first item.
+  std::vector<std::vector<int>> byLeaf_;  // [leaf] -> items.
+  Marks inS_, visit_;
+  int nOuts_ = 0, startItem_ = -1, volLimit_ = 0, rest_ = -1;
+  std::vector<int> byVol_;  // Items by decreasing volume.
+  std::set<std::vector<int>> visited_;  // States (T, U) of the current start.
+  int maxPiece_[5] = {0, 0, 0, 0, 0};   // [number of outputs]
+  std::vector<Piece> pieces_;
+  std::vector<std::vector<int>> bySize_;                   // [t] -> pieces
+  std::vector<std::vector<std::vector<int>>> byLeafSize_;  // [t][leaf]
+  std::vector<Marks> seen_;  // Pieces already tried, per depth.
+  std::set<KlCut> maxSets_;  // V holds the outputs only.
 };
 
 // ---------------------------------------------------------------------------
