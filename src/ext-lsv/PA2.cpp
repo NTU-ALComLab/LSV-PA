@@ -281,6 +281,10 @@ bool check_k4(Abc_Ntk_t * pNtk, std::vector<int> & interior){
     return true;
 }
 
+
+
+
+
 void Lsv_PA2_kl_flex(Abc_Ntk_t* pNtk, int k, int l) {
     Vec_Ptr_t * internal_nodes = Abc_NtkDfs(pNtk, 0);
     std::vector<int> internal_id;
@@ -327,11 +331,59 @@ void Lsv_PA2_kl_flex(Abc_Ntk_t* pNtk, int k, int l) {
         //printf("\n");
     }
 
-    for (int i = 0; i<all_KLcuts.size(); i++){
+    /*for (int i = 0; i<all_KLcuts.size(); i++){
         printKLCut(all_KLcuts[i]); printf("\t\t%d\n", all_KLcuts_interiors[i].size() + all_KLcuts[i].first.size());
+    }*/
+
+    // recup taille max
+    int max_size = 0;
+    for (int i = 0; i<all_KLcuts.size(); i++){
+        if (all_KLcuts_interiors[i].size() + all_KLcuts[i].first.size() > max_size){
+            max_size = all_KLcuts_interiors[i].size() + all_KLcuts[i].first.size();
+        }
+    }
+    //filtrer les trop petits
+    std::vector<KLCut> all_max_KLcuts;
+    std::vector<std::vector<int>> all_max_KLcuts_interiors;
+    for (int i = 0; i<all_KLcuts.size(); i++){
+        if (all_KLcuts_interiors[i].size() + all_KLcuts[i].first.size() == max_size){
+            all_max_KLcuts.push_back(all_KLcuts[i]);
+            all_max_KLcuts_interiors.push_back(all_KLcuts_interiors[i]);
+        }
     }
 
-    // recup taille max, filtrer les trop petits, puis calculer les flex
+    /* STEP 2 */
+    
+    /*for (int i = 0; i<all_max_KLcuts.size(); i++){
+        printKLCut(all_max_KLcuts[i]); printf("\t\t%d\n", all_max_KLcuts_interiors[i].size() + all_max_KLcuts[i].first.size());
+
+
+        // build the miter network
+        Abc_Ntk_t * pMiterNetwork = Abc_NtkAlloc(ABC_NTK_STRASH, ABC_FUNC_AIG, 1);
+
+        // create the Pi
+        Abc_Obj_t* pPi; int j;
+        Abc_NtkForEachPi(pNtk, pPi, j){
+            Abc_NtkCreatePi(pMiterNetwork); // miter_Pi_[j] = x_[j]
+        }
+        for (int n=0; n<all_max_KLcuts[i].first.size(); n++){
+            Abc_NtkCreatePi(pMiterNetwork); // miter_Pi_[|X| + j] = p_j
+        }
+
+        // create the Po
+        Abc_Obj_t* mu = Abc_NtkCreatePo(pMiterNetwork);
+
+        for (int n=0; n<all_max_KLcuts[i].second.size(); n++){
+            Abc_NtkCreatePo(pMiterNetwork); // miter_Pi_[1 + j] = u_j
+        }
+
+        // create the end of the circuit
+        Abc_AigOr;
+        Abc_Obj_t *Abc_AigOr(Abc_Aig_t *pMan, Abc_Obj_t *p0, Abc_Obj_t *p1);
+    }*/
+
+   /* STEP 2 */
+    
 }
 
 
