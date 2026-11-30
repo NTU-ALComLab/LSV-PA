@@ -1,8 +1,10 @@
 #include "base/abc/abc.h"
 #include "base/main/main.h"
 #include "base/main/mainInt.h"
+#include "sat/cnf/cnf.h"
+#include "sat/bsat/satSolver.h"
 
-
+#include <cstdint>
 #include <vector>
 #include <map>
 #include <set>
@@ -281,11 +283,187 @@ bool check_k4(Abc_Ntk_t * pNtk, std::vector<int> & interior){
     return true;
 }
 
+/* Début ajout fonction */
+
+extern "C" {
+    Aig_Man_t* Abc_NtkToDar(Abc_Ntk_t* pNtk, int fExors, int fRegisters);
+}
+
+static Abc_Ntk_t * buildKLCutMiter(Abc_Ntk_t * pNtk, KLCut & cut) {
+    Abc_Ntk_t * pMiter = Abc_NtkAlloc(ABC_NTK_STRASH, ABC_FUNC_AIG, 1);
+    pMiter->pName = Extra_UtilStrsav("kl_miter");
+    Abc_Aig_t * pMan = (Abc_Aig_t *)pMiter->pManFunc;
+
+    int maxId = Abc_NtkObjNumMax(pNtk);
+    std::vector<Abc_Obj_t *> mapC(maxId, nullptr);
+    std::vector<Abc_Obj_t *> mapC2(maxId, nullptr);
+
+    Abc_Obj_t * pConst1 = Abc_AigConst1(pNtk);
+    Abc_Obj_t * pMiterConst1 = Abc_AigConst1(pMiter);
+    mapC[Abc_ObjId(pConst1)] = pMiterConst1;
+    mapC2[Abc_ObjId(pConst1)] = pMiterConst1;
+
+    // Shared PIs X
+    Abc_Obj_t * pObj;
+    int i;
+    Abc_NtkForEachPi(pNtk, pObj, i) {
+        Abc_Obj_t * pNewPi = Abc_NtkCreatePi(pMiter);
+        mapC[Abc_ObjId(pObj)] = pNewPi;
+        mapC2[Abc_ObjId(pObj)] = pNewPi;
+    }
+
+    // New PIs p = (p_1, ..., p_m) replacing roots V in copy C'
+    for (int vId : cut.first) {
+        Abc_Obj_t * pNewPi = Abc_NtkCreatePi(pMiter);
+        mapC2[vId] = pNewPi;
+    }
+
+    // Build internal AIG nodes for C and C' in topological order
+    Vec_Ptr_t * vNodes = Abc_NtkDfs(pNtk, 0);
+    Vec_PtrForEachEntry(Abc_Obj_t *, vNodes, pObj, i) {
+        int id = Abc_ObjId(pObj);
+        int id0 = Abc_ObjId(Abc_ObjFanin0(pObj));
+        int id1 = Abc_ObjId(Abc_ObjFanin1(pObj));
+        int c0 = Abc_ObjFaninC0(pObj);
+        int c1 = Abc_ObjFaninC1(pObj);
+
+        Abc_Obj_t * pFan0C = Abc_ObjNotCond(mapC[id0], c0);
+        Abc_Obj_t * pFan1C = Abc_ObjNotCond(mapC[id1], c1);
+        mapC[id] = Abc_AigAnd(pMan, pFan0C, pFan1C);
+
+        // In C', roots in V are already mapped to PIs p_j
+        if (mapC2[id] == nullptr) {
+            Abc_Obj_t * pFan0C2 = Abc_ObjNotCond(mapC2[id0], c0);
+            Abc_Obj_t * pFan1C2 = Abc_ObjNotCond(mapC2[id1], c1);
+            mapC2[id] = Abc_AigAnd(pMan, pFan0C2, pFan1C2);
+        }
+    }
+    Vec_PtrFree(vNodes);
+
+    // Output mu = OR_k (Z_k XOR Z'_k)
+    Abc_Obj_t * pMuFunc = Abc_ObjNot(pMiterConst1);
+    Abc_NtkForEachPo(pNtk, pObj, i) {
+        int fanId = Abc_ObjId(Abc_ObjFanin0(pObj));
+        int fanC = Abc_ObjFaninC0(pObj);
+        Abc_Obj_t * pDriverC = Abc_ObjNotCond(mapC[fanId], fanC);
+        Abc_Obj_t * pDriverC2 = Abc_ObjNotCond(mapC2[fanId], fanC);
+        Abc_Obj_t * pXor = Abc_AigXor(pMan, pDriverC, pDriverC2);
+        pMuFunc = Abc_AigOr(pMan, pMuFunc, pXor);
+    }
+
+    Abc_Obj_t * pPoMu = Abc_NtkCreatePo(pMiter);
+    Abc_ObjAddFanin(pPoMu, pMuFunc);
+
+    // Outputs U = (u_1, ..., u_n) from copy C
+    for (int uId : cut.second) {
+        Abc_Obj_t * pPoU = Abc_NtkCreatePo(pMiter);
+        Abc_ObjAddFanin(pPoU, mapC[uId]);
+    }
+
+    Abc_AigCleanup(pMan);
+    return pMiter;
+}
 
 
+static std::vector<uint64_t> computeKLCutFlexibility(Abc_Ntk_t * pNtk, KLCut & cut) {
+    int m = static_cast<int>(cut.first.size());
+    int n = static_cast<int>(cut.second.size());
+    int nOrigPis = Abc_NtkPiNum(pNtk);
+    uint64_t numU = 1ULL << n;
+    uint64_t numC = 1ULL << m;
+    uint64_t fullMask = (m >= 6) ? ~0ULL : ((1ULL << numC) - 1ULL);
+
+    std::vector<uint64_t> masks(numU, 0);
+
+    Abc_Ntk_t * pMiter = buildKLCutMiter(pNtk, cut);
+    Aig_Man_t * pAig = Abc_NtkToDar(pMiter, 0, 0);
+    Cnf_Dat_t * pCnf = Cnf_Derive(pAig, Aig_ManCoNum(pAig));
+    sat_solver * pSat = (sat_solver *)Cnf_DataWriteIntoSolver(pCnf, 1, 0);
+
+    if (pSat == nullptr) { // Trivially unsatisfiable CNF
+        std::fill(masks.begin(), masks.end(), fullMask);
+        Cnf_DataFree(pCnf);
+        Aig_ManStop(pAig);
+        Abc_NtkDelete(pMiter);
+        return masks;
+    }
+
+    int varMu = pCnf->pVarNums[Aig_ManCo(pAig, 0)->Id];
+    std::vector<int> varU(n);
+    for (int i = 0; i < n; ++i) {
+        varU[i] = pCnf->pVarNums[Aig_ManCo(pAig, 1 + i)->Id];
+    }
+    std::vector<int> varP(m);
+    for (int j = 0; j < m; ++j) {
+        varP[j] = pCnf->pVarNums[Aig_ManCi(pAig, nOrigPis + j)->Id];
+    }
+
+    std::vector<lit> assump(n + m + 1);
+    for (uint64_t u = 0; u < numU; ++u) {
+        for (int i = 0; i < n; ++i) {
+            int bit = static_cast<int>((u >> (n - 1 - i)) & 1ULL);
+            assump[i] = Abc_Var2Lit(varU[i], 1 - bit);
+        }
+
+        // Is u produced by some PI assignment?
+        int statusU = sat_solver_solve(pSat, assump.data(), assump.data() + n, 0, 0, 0, 0);
+        if (statusU == l_False) {
+            masks[u] = fullMask;
+            continue;
+        }
+
+        // observability check: can any p make mu = 1 under U = u?
+        assump[n] = Abc_Var2Lit(varMu, 0);
+        int statusUMu = sat_solver_solve(pSat, assump.data(), assump.data() + n + 1, 0, 0, 0, 0);
+        if (statusUMu == l_False) {
+            masks[u] = fullMask;
+            continue;
+        }
+
+        // For every c in B^m, solve with U = u, p = c, mu = 1
+        assump[n + m] = Abc_Var2Lit(varMu, 0);
+        uint64_t mask = 0;
+        for (uint64_t c = 0; c < numC; ++c) {
+            for (int j = 0; j < m; ++j) {
+                int bit = static_cast<int>((c >> (m - 1 - j)) & 1ULL);
+                assump[n + j] = Abc_Var2Lit(varP[j], 1 - bit);
+            }
+            int status = sat_solver_solve(pSat, assump.data(), assump.data() + n + m + 1, 0, 0, 0, 0);
+            if (status == l_False) {
+                mask |= (1ULL << c);
+            }
+        }
+        masks[u] = mask;
+    }
+
+    sat_solver_delete(pSat);
+    Cnf_DataFree(pCnf);
+    Aig_ManStop(pAig);
+    Abc_NtkDelete(pMiter);
+    return masks;
+}
+
+
+
+static void printKLCutFlexibility(KLCut & cut, const std::vector<uint64_t> & masks) {
+    for (size_t i = 0; i < cut.first.size(); ++i) {
+        if (i > 0) printf(" ");
+        printf("%d", cut.first[i]);
+    }
+    printf(":");
+    for (size_t i = 0; i < cut.second.size(); ++i) {
+        printf(" %d", cut.second[i]);
+    }
+    printf(":");
+    for (size_t i = 0; i < masks.size(); ++i) {
+        printf(" %llX", static_cast<unsigned long long>(masks[i]));
+    }
+    printf("\n");
+}
 
 
 void Lsv_PA2_kl_flex(Abc_Ntk_t* pNtk, int k, int l) {
+    /* STEP 1 */
     Vec_Ptr_t * internal_nodes = Abc_NtkDfs(pNtk, 0);
     std::vector<int> internal_id;
 
@@ -314,26 +492,17 @@ void Lsv_PA2_kl_flex(Abc_Ntk_t* pNtk, int k, int l) {
     std::vector<KLCut> all_KLcuts;
     std::vector<std::vector<int>> all_KLcuts_interiors;
     for (auto cut : candidates){
-        //printKLCut(cut);
         Abc_NtkIncrementTravId(pNtk);
         std::vector<int> interior;
         if (check_k2(pNtk, cut, interior)){
-            //printf("  -  OK K2");
             if (check_k3(pNtk, cut)){
-                //printf("  -  OK K3");
                 if (check_k4(pNtk, interior)){
-                    //printf("  -  OK K4");
                     all_KLcuts.push_back(cut);
                     all_KLcuts_interiors.push_back(interior);
                 }
             }
         }
-        //printf("\n");
     }
-
-    /*for (int i = 0; i<all_KLcuts.size(); i++){
-        printKLCut(all_KLcuts[i]); printf("\t\t%d\n", all_KLcuts_interiors[i].size() + all_KLcuts[i].first.size());
-    }*/
 
     // recup taille max
     int max_size = 0;
@@ -342,7 +511,7 @@ void Lsv_PA2_kl_flex(Abc_Ntk_t* pNtk, int k, int l) {
             max_size = all_KLcuts_interiors[i].size() + all_KLcuts[i].first.size();
         }
     }
-    //filtrer les trop petits
+    // filter the smallest
     std::vector<KLCut> all_max_KLcuts;
     std::vector<std::vector<int>> all_max_KLcuts_interiors;
     for (int i = 0; i<all_KLcuts.size(); i++){
@@ -352,38 +521,13 @@ void Lsv_PA2_kl_flex(Abc_Ntk_t* pNtk, int k, int l) {
         }
     }
 
+    
+
     /* STEP 2 */
-    
-    /*for (int i = 0; i<all_max_KLcuts.size(); i++){
-        printKLCut(all_max_KLcuts[i]); printf("\t\t%d\n", all_max_KLcuts_interiors[i].size() + all_max_KLcuts[i].first.size());
-
-
-        // build the miter network
-        Abc_Ntk_t * pMiterNetwork = Abc_NtkAlloc(ABC_NTK_STRASH, ABC_FUNC_AIG, 1);
-
-        // create the Pi
-        Abc_Obj_t* pPi; int j;
-        Abc_NtkForEachPi(pNtk, pPi, j){
-            Abc_NtkCreatePi(pMiterNetwork); // miter_Pi_[j] = x_[j]
-        }
-        for (int n=0; n<all_max_KLcuts[i].first.size(); n++){
-            Abc_NtkCreatePi(pMiterNetwork); // miter_Pi_[|X| + j] = p_j
-        }
-
-        // create the Po
-        Abc_Obj_t* mu = Abc_NtkCreatePo(pMiterNetwork);
-
-        for (int n=0; n<all_max_KLcuts[i].second.size(); n++){
-            Abc_NtkCreatePo(pMiterNetwork); // miter_Pi_[1 + j] = u_j
-        }
-
-        // create the end of the circuit
-        Abc_AigOr;
-        Abc_Obj_t *Abc_AigOr(Abc_Aig_t *pMan, Abc_Obj_t *p0, Abc_Obj_t *p1);
-    }*/
-
-   /* STEP 2 */
-    
+    for (size_t i = 0; i < all_max_KLcuts.size(); ++i) {
+        std::vector<uint64_t> masks = computeKLCutFlexibility(pNtk, all_max_KLcuts[i]);
+        printKLCutFlexibility(all_max_KLcuts[i], masks);
+    }
 }
 
 
@@ -434,7 +578,7 @@ int Lsv_PA2_Command_kl_flex(Abc_Frame_t* pAbc, int argc, char** argv) {
 
     usage:
     Abc_Print(-2, "usage: lsv_kl_flex <k> <l> [-h]\n");
-    Abc_Print(-2, "\t        enumerate all KL cuts (U, V) of the current network with |U| ≤ k and |V| ≤ l, determine the maximum size among them, and print one line for each maximum KL cut\n");
+    Abc_Print(-2, "\t        enumerate all KL cuts (U, V) of the current network with |U| ≤ k and |V| ≤ l, determine the maximum size among them, and print one line for each maximum KL cut and compute the flexibility with SAT\n");
     Abc_Print(-2, "\t-h    : print the command usage\n");
     return 1;
 }
