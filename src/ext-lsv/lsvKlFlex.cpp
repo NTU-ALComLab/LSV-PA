@@ -1,29 +1,6 @@
 // LSV PA2: lsv_kl_flex <k> <l>
-//
-// Enumerates the maximum KL cuts (U, V) of a strashed AIG and prints the
-// flexibility of each of them.
-//
-// Step 1 (enumeration).  A KL cut is described by its "region" R = V + I(U, V)
-// (the roots and the interior nodes):
-//   * U is exactly the set of fanins of R that are not in R,
-//   * every node of R that has a fanout outside R (or drives a PO) is a root.
-// So a region R fixes U and the set Vmin of nodes that are forced to be roots,
-// and the KL cuts with this region are (U, V) for Vmin <= V <= R.  The size of
-// all of them is |R|, hence it is enough to find the regions of maximum size.
-//
-// A region is a union of connected regions ("pieces") that do not touch each
-// other.  The pieces are enumerated from the k-feasible cuts of PA1: the cone
-// of a node w.r.t. one of its cuts is a seed, and a seed is extended by
-// deciding, for every fanout of a node in the region, whether this fanout is
-// inside the region (then the cut of its other fanin is chosen among the
-// k-feasible cuts) or outside (then the node becomes a root).  Finally pieces
-// are combined by a branch-and-bound search.
-//
-// Step 2 (flexibility).  A pair (u, c) is not in the flexibility iff some
-// input produces the leaf value u and a PO changes when the roots are replaced
-// by the constants c.  Most of these pairs are found by simulating random
-// patterns; the others are decided by a SAT solver on a miter of the network
-// and of a copy whose roots are replaced by free variables.
+// Step 1 finds the biggest KL cuts, step 2 gets their flexibility with
+// simulation + SAT.
 
 #include "base/abc/abc.h"
 #include "base/main/main.h"
@@ -42,9 +19,8 @@ namespace {
 
 typedef vector<int> IdVec;
 
-// A k-feasible cut (own data structure, as in PA1): sorted leaf IDs plus a
-// 64-bit signature that is used to skip hopeless merges and subset tests.
 enum { KL_KMAX = 7 };
+// my own cut struct like in PA1: sorted leaves + a signature for quick checks
 struct Cut {
   uint64_t sig;
   int n;
@@ -57,7 +33,6 @@ inline int CountOnes64(uint64_t x) {
   return c;
 }
 
-// returns true iff the leaves of a are a subset of the leaves of b
 inline bool CutIsSubset(const Cut& a, const Cut& b) {
   if (a.n > b.n || (a.sig & ~b.sig)) return false;
   int j = 0;
@@ -75,63 +50,58 @@ class KlMan {
   void Run();
 
  private:
-  // ---- network -------------------------------------------------------------
   enum { KIND_OTHER = 0, KIND_CI = 1, KIND_AND = 2 };
   Abc_Ntk_t* pNtk_;
   int k_, l_;
   int nObj_ = 0;
-  vector<unsigned char> kind_;      // KIND_*
-  vector<int> fi0_, fi1_;           // fanin IDs of AND nodes
-  vector<unsigned char> fc0_, fc1_; // fanin complement flags
-  vector<IdVec> fanouts_;           // AND fanouts of every object
-  vector<unsigned char> drivesCo_;  // the object drives a CO
-  vector<int> rank_;                // position of an AND node in topological order
-  vector<int> minDepth_;            // length of the shortest path to a CI
-  IdVec order_;                     // AND nodes in topological order
-  vector<vector<Cut> > cuts_;       // irredundant k-feasible cuts of every object (trivial cut first)
+  vector<unsigned char> kind_;
+  vector<int> fi0_, fi1_;
+  vector<unsigned char> fc0_, fc1_;
+  vector<IdVec> fanouts_;
+  vector<unsigned char> drivesCo_;
+  vector<int> rank_;
+  vector<int> minDepth_;
+  IdVec order_;
+  vector<vector<Cut> > cuts_;  // k-feasible cuts of every node
 
   void BuildGraph();
   void EnumerateCuts();
 
-  // ---- shared scratch data --------------------------------------------------
   int stamp_ = 0;
   vector<int> visit_, cutMark_;
   IdVec stk_, stk2_, newNodes_;
-  vector<int> leafCnt_;             // > 0 iff the object is a leaf of the current region
+  vector<int> leafCnt_;  // > 0: the node is a leaf right now
 
   bool LeafHasFreePath(int u);
 
-  // ---- enumeration of the connected pieces ----------------------------------
   enum { ST_NONE = 0, ST_R = 1, ST_U = 2, ST_OUT = 3 };
   enum { OP_ADD_R, OP_ADD_U, OP_OUT, OP_ROOT, OP_COVER };
   struct Undo {
     unsigned char op, old;
     int id;
   };
-  vector<unsigned char> status_;    // ST_*
-  vector<unsigned char> isRoot_;    // declared root
-  vector<unsigned char> covered_;   // in the cone of a declared root
+  vector<unsigned char> status_;
+  vector<unsigned char> isRoot_;
+  vector<unsigned char> covered_;
   IdVec Rlist_, Ulist_;
   int nRoots_ = 0, nUncovered_ = 0, topRank_ = 0;
   vector<Undo> undo_;
 
   struct Piece {
-    size_t off;                     // pool_: R nodes, then leaves, then roots
+    size_t off;
     int nR, nU, nV;
   };
   vector<Piece> pieces_;
   vector<int> pool_;
-  int L_ = 1;                       // root budget of the current stage (1, 2, ..., l)
-  int inc_ = 0;                     // lower bound on the maximum size of the current stage
-  int B_[8] = {0};                  // B_[j]: maximum size of a KL cut with at most j roots
+  int L_ = 1;
+  int inc_ = 0;  // best size found so far in this stage
+  int B_[8] = {0};  // B_[j] = max size with at most j roots
 
   void UndoTo(size_t mark);
   bool PushR(int id);
   bool PushU(int id);
   void Cover(int x);
   bool DeclareRoot(int x);
-  // With all roots used the region cannot grow any more: it is useless if a
-  // node is not in the cone of a root or if the region is too small.
   bool Dead() const { return nRoots_ == L_ && (nUncovered_ > 0 || (int)Rlist_.size() < inc_); }
   bool DomOk() { return (int)Ulist_.size() < k_ || DomSize() >= inc_; }
   int DomSize();
@@ -141,8 +111,7 @@ class KlMan {
   void RecordPiece();
   void EnumeratePieces();
 
-  // ---- combination of the pieces --------------------------------------------
-  vector<int> sorted_;              // piece indices, largest first
+  vector<int> sorted_;
   vector<unsigned char> inR_;
   IdVec unionU_, chosen_;
   int best_ = 0;
@@ -150,14 +119,13 @@ class KlMan {
 
   void Combine(int start, int curSize, int q);
 
-  // ---- flexibility ------------------------------------------------------------
   enum { SIM_WORDS = 32 };
   vector<int> tfoMark_, rootIdx_;
-  vector<int> varX_, varY_, varD_;  // SAT variables of copy C, of copy C' and of the differences
-  IdVec nodesP_, drivers_;          // nodes of copy C' in topological order; drivers of the POs that can differ
-  int tfoStamp_ = 0;                // tfoMark_[x] == tfoStamp_: x is in the fanout of the roots
-  vector<uint64_t> sim_, simY_;     // random simulation of the network and of copy C'
-  sat_solver* pSat_ = NULL;         // contains the CNF of the network (copy C)
+  vector<int> varX_, varY_, varD_;  // SAT vars: original, copy with forced roots, "differs"
+  IdVec nodesP_, drivers_;
+  int tfoStamp_ = 0;
+  vector<uint64_t> sim_, simY_;
+  sat_solver* pSat_ = NULL;
   int nBaseVars_ = 0;
 
   void PrepareFlex();
@@ -169,10 +137,6 @@ class KlMan {
   void ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks);
   void PrintCut(const IdVec& U, const IdVec& V, const IdVec& Vmin, const vector<unsigned>& masksMin);
 };
-
-// -----------------------------------------------------------------------------
-// network
-// -----------------------------------------------------------------------------
 
 void KlMan::BuildGraph() {
   Abc_Obj_t* pObj;
@@ -219,10 +183,8 @@ void KlMan::BuildGraph() {
   varD_.assign(nObj_, -1);
 }
 
-// The k-feasible cuts of PA1: the cuts of a node are its trivial cut and the
-// unions (of at most k leaves) of one cut of each fanin.  Only irredundant
-// cuts are kept (a cut that contains another cut of the same node has a leaf
-// that is not needed, so it can never satisfy (K3)).
+// k-feasible cuts as in PA1.  A cut that contains another cut of the same node
+// is dropped, it has a useless leaf so it can't pass (K3) anyway.
 void KlMan::EnumerateCuts() {
   cuts_.assign(nObj_, vector<Cut>());
   Cut t;
@@ -242,7 +204,6 @@ void KlMan::EnumerateCuts() {
       for (const Cut& b : c1) {
         t.sig = a.sig | b.sig;
         if (CountOnes64(t.sig) > k_) continue;
-        // merge the two sorted leaf lists
         int i = 0, j = 0, n = 0;
         bool fOk = true;
         while (i < a.n || j < b.n) {
@@ -259,7 +220,6 @@ void KlMan::EnumerateCuts() {
         }
         if (!fOk) continue;
         t.n = n;
-        // skip the cut if it contains (or equals) a cut found before
         bool fDominated = false;
         for (const Cut& r : res)
           if (CutIsSubset(r, t)) {
@@ -267,7 +227,6 @@ void KlMan::EnumerateCuts() {
             break;
           }
         if (fDominated) continue;
-        // remove the cuts that contain the new cut
         size_t w = 0;
         for (size_t q = 0; q < res.size(); q++)
           if (!CutIsSubset(t, res[q])) {
@@ -287,7 +246,7 @@ void KlMan::EnumerateCuts() {
   }
 }
 
-// Second half of (K3): leaf u has a path to a CI that avoids the other leaves.
+// (K3): the leaf still needs a way down to a PI that avoids the other leaves
 bool KlMan::LeafHasFreePath(int u) {
   int s = ++stamp_;
   stk2_.clear();
@@ -299,7 +258,7 @@ bool KlMan::LeafHasFreePath(int u) {
     if (kind_[n] == KIND_CI) return true;
     if (kind_[n] != KIND_AND) continue;
     int a = fi0_[n], b = fi1_[n];
-    if (minDepth_[a] < minDepth_[b]) swap(a, b);  // expand the shallower fanin first
+    if (minDepth_[a] < minDepth_[b]) swap(a, b);
     if (visit_[a] != s && leafCnt_[a] == 0) {
       visit_[a] = s;
       stk2_.push_back(a);
@@ -311,10 +270,6 @@ bool KlMan::LeafHasFreePath(int u) {
   }
   return false;
 }
-
-// -----------------------------------------------------------------------------
-// enumeration of the connected pieces
-// -----------------------------------------------------------------------------
 
 void KlMan::UndoTo(size_t mark) {
   while (undo_.size() > mark) {
@@ -346,7 +301,6 @@ void KlMan::UndoTo(size_t mark) {
   }
 }
 
-// Makes a node a leaf.  Region nodes that feed a leaf must be roots.
 bool KlMan::PushU(int id) {
   Undo e = {OP_ADD_U, status_[id], id};
   undo_.push_back(e);
@@ -361,10 +315,7 @@ bool KlMan::PushU(int id) {
   return true;
 }
 
-// Number of nodes that can still belong to a region whose leaves are exactly
-// the current leaves: the nodes all of whose paths to the PIs pass through a
-// leaf (computed from the leaves towards the POs), except excluded nodes.
-// The count stops as soon as it reaches the bound inc_.
+// quick bound: how many nodes sit completely above the current leaves
 int KlMan::DomSize() {
   int s = ++stamp_, cnt = 0;
   stk2_.clear();
@@ -385,7 +336,6 @@ int KlMan::DomSize() {
   return cnt;
 }
 
-// Marks x and the region nodes in its fanin cone as covered by a root.
 void KlMan::Cover(int x) {
   if (covered_[x]) return;
   stk2_.clear();
@@ -409,7 +359,6 @@ void KlMan::Cover(int x) {
   }
 }
 
-// Declares x a root.
 bool KlMan::DeclareRoot(int x) {
   if (nRoots_ >= L_) return false;
   Undo e = {OP_ROOT, 0, x};
@@ -420,8 +369,7 @@ bool KlMan::DeclareRoot(int x) {
   return true;
 }
 
-// Adds a node to the region.  A node that drives a PO (or has no fanout at
-// all) cannot be an interior node, so it is declared a root immediately.
+// put a node into the region; if it drives a PO or something outside, it must be a root
 bool KlMan::PushR(int id) {
   Undo e = {OP_ADD_R, status_[id], id};
   undo_.push_back(e);
@@ -436,7 +384,7 @@ bool KlMan::PushR(int id) {
     if (st == ST_R) {
       if (covered_[y]) fCover = true;
     } else if (st != ST_NONE || rank_[y] > topRank_) {
-      fRoot = true;  // a fanout that is certainly outside the region
+      fRoot = true;
     }
   }
   if (fCover) Cover(id);
@@ -444,11 +392,7 @@ bool KlMan::PushR(int id) {
   return true;
 }
 
-// Makes the cone of g w.r.t. the given cut of g part of the region: the cut
-// nodes become leaves and the nodes between g and the cut join the region.
-// Fails if this is inconsistent with the current region, i.e., if the leaves
-// that g reaches (stopping at the leaves of the extended region) are not
-// exactly the given cut.  On failure the caller has to undo.
+// pull the cone of g (down to this cut) into the region; false means it doesn't fit
 bool KlMan::AddCone(int g, const Cut& cut, bool& fLeavesAdded) {
   int nNew = 0;
   for (int i = 0; i < cut.n; i++) {
@@ -457,7 +401,7 @@ bool KlMan::AddCone(int g, const Cut& cut, bool& fLeavesAdded) {
     if (status_[c] != ST_U) nNew++;
   }
   if ((int)Ulist_.size() + nNew > k_) return false;
-  if (cut.n == 1 && cut.v[0] == g) {  // trivial cut: g itself is a leaf
+  if (cut.n == 1 && cut.v[0] == g) {
     if (status_[g] != ST_U) {
       fLeavesAdded = true;
       return PushU(g);
@@ -488,7 +432,7 @@ bool KlMan::AddCone(int g, const Cut& cut, bool& fLeavesAdded) {
       }
     }
   }
-  if (nReached != cut.n) return false;  // a cut node is not reached
+  if (nReached != cut.n) return false;
   for (int i = 0; i < cut.n; i++)
     if (status_[cut.v[i]] != ST_U) {
       fLeavesAdded = true;
@@ -507,7 +451,6 @@ bool KlMan::CheckLeaves() {
 
 void KlMan::RecordPiece() {
   int size = (int)Rlist_.size();
-  // the other pieces of a region have at most B_[L_ - nRoots_] nodes
   if (size + B_[L_ - nRoots_] < inc_) return;
   if (size > inc_) inc_ = size;
   Piece p;
@@ -522,13 +465,11 @@ void KlMan::RecordPiece() {
   pieces_.push_back(p);
 }
 
-// Decides the fanouts of the region nodes, starting at fanout fi of the ri-th
-// region node.  Every fanout y of a region node x is either inside the final
-// region or outside; in the latter case x must be a root.
+// The main search.  Every fanout y of a region node x is either inside the
+// region or outside; if it's outside, x has to be a root.  Try both.
 void KlMan::Grow(size_t ri, size_t fi) {
   size_t mark = undo_.size();
   while (true) {
-    // find the next undecided fanout
     bool fFound = false, fDead = false;
     int x = -1, y = -1;
     while (ri < Rlist_.size()) {
@@ -541,7 +482,7 @@ void KlMan::Grow(size_t ri, size_t fi) {
           fi++;
           continue;
         }
-        if (st != ST_NONE || rank_[y] > topRank_) {  // y is certainly outside
+        if (st != ST_NONE || rank_[y] > topRank_) {
           if (!isRoot_[x] && (!DeclareRoot(x) || Dead())) {
             fDead = true;
             break;
@@ -561,7 +502,7 @@ void KlMan::Grow(size_t ri, size_t fi) {
       RecordPiece();
       break;
     }
-    // case 1: y is inside the region (y then needs another root above it)
+    // try y inside
     if (nRoots_ < L_) {
       int g = (fi0_[y] == x) ? fi1_[y] : fi0_[y];
       if (status_[g] == ST_R || status_[g] == ST_U) {
@@ -570,7 +511,7 @@ void KlMan::Grow(size_t ri, size_t fi) {
         UndoTo(m2);
       } else {
         const vector<Cut>& cg = cuts_[g];
-        size_t nTry = (status_[g] == ST_OUT) ? 1 : cg.size();  // an outside node can only be a leaf
+        size_t nTry = (status_[g] == ST_OUT) ? 1 : cg.size();
         for (size_t ci = 0; ci < nTry; ci++) {
           size_t m2 = undo_.size();
           bool fLeavesAdded = false;
@@ -581,12 +522,12 @@ void KlMan::Grow(size_t ri, size_t fi) {
         }
       }
     }
-    // case 2: y is outside the region, so x is a root
+    // then y outside
     Undo e = {OP_OUT, 0, y};
     undo_.push_back(e);
     status_[y] = ST_OUT;
     if (!isRoot_[x] && (!DeclareRoot(x) || Dead())) break;
-    {  // the other fanin of y also has a fanout outside the region
+    {
       int g = (fi0_[y] == x) ? fi1_[y] : fi0_[y];
       if (status_[g] == ST_R && !isRoot_[g] && (!DeclareRoot(g) || Dead())) break;
     }
@@ -597,7 +538,7 @@ void KlMan::Grow(size_t ri, size_t fi) {
 
 void KlMan::EnumeratePieces() {
   for (int t : order_) {
-    topRank_ = rank_[t];  // t is the last node of the piece in topological order
+    topRank_ = rank_[t];
     const vector<Cut>& ct = cuts_[t];
     for (size_t ci = 1; ci < ct.size(); ci++) {
       bool fLeavesAdded = false;
@@ -609,17 +550,11 @@ void KlMan::EnumeratePieces() {
   }
 }
 
-// -----------------------------------------------------------------------------
-// combination of the pieces
-// -----------------------------------------------------------------------------
-
-// Adds pieces sorted_[start..] to the current region.  Pieces of one region
-// must not overlap or touch each other.  q is the number of roots left.
+// pieces that don't touch each other can be put together: plain branch and bound
 void KlMan::Combine(int start, int curSize, int q) {
   int nPieces = (int)sorted_.size();
   for (int j = start; j < nPieces; j++) {
     const Piece& p = pieces_[sorted_[j]];
-    // every further piece is not larger than p and needs at least one root
     if ((long long)curSize + (long long)p.nR * q < best_) break;
     if (p.nV > q) continue;
     if (curSize + p.nR + B_[q - p.nV] < best_) continue;
@@ -638,7 +573,7 @@ void KlMan::Combine(int start, int curSize, int q) {
     for (int i = 0; i < p.nR; i++) inR_[pR[i]] = 1;
     for (int i = 0; i < p.nU; i++)
       if (leafCnt_[pU[i]]++ == 0) unionU_.push_back(pU[i]);
-    if (nNew > 0 && !chosen_.empty())  // (K3) for the union of the leaves
+    if (nNew > 0 && !chosen_.empty())
       for (size_t i = 0; i < unionU_.size() && fOk; i++)
         if (!LeafHasFreePath(unionU_[i])) fOk = false;
     if (fOk) {
@@ -658,14 +593,7 @@ void KlMan::Combine(int start, int curSize, int q) {
   }
 }
 
-// -----------------------------------------------------------------------------
-// flexibility
-// -----------------------------------------------------------------------------
-
-// Data shared by the flexibility computations of all cuts: a bit-parallel
-// random simulation of the network and a SAT solver with the CNF of the
-// network (copy C).  The solver is bookmarked here, and every cut rolls it
-// back to this state when it is done.
+// done only once: random simulation of the whole network and one SAT solver with its CNF
 void KlMan::PrepareFlex() {
   sim_.assign((size_t)nObj_ * SIM_WORDS, 0);
   simY_.assign((size_t)nObj_ * SIM_WORDS, 0);
@@ -707,11 +635,10 @@ void KlMan::PrepareFlex() {
   sat_solver_bookmark(pSat_);
 }
 
-// Simulates copy C' on the random patterns with the roots forced to the value c.
 void KlMan::SimulateCopy(int c, int m) {
   for (int x : nodesP_) {
     uint64_t* y = &simY_[(size_t)x * SIM_WORDS];
-    if (rootIdx_[x] >= 0) {  // the root with the smallest ID is the MSB
+    if (rootIdx_[x] >= 0) {
       uint64_t val = ((c >> (m - 1 - rootIdx_[x])) & 1) ? ~(uint64_t)0 : 0;
       for (int w = 0; w < SIM_WORDS; w++) y[w] = val;
       continue;
@@ -724,22 +651,12 @@ void KlMan::SimulateCopy(int c, int m) {
   }
 }
 
-// Decides by SAT whether the pair (u, c) is bad.  The first nBase entries of
-// assump are the assumptions U = u, (roots in C) = c* and p = c.
-// A plain call (with mu assumed) is tried first.  If it does not finish within
-// a few conflicts, the difference is followed from the roots towards the POs:
-// for every node of C' (in topological order) that never differs from its copy
-// in the patterns with U = u, a bounded call tries to prove that it cannot
-// differ at all.  What is proven is added as a clause guarded by a new
-// activation variable; these lemmas cut the difference off where it dies out,
-// which makes the final call (with mu assumed again) easy.  The final call is
-// attempted with a small budget from time to time, because usually only a few
-// of the lemmas are needed, and the nodes that stay undecided are retried
-// with larger budgets until the pair is decided.
+// Is (u, c) bad?  Ask SAT directly first.  If that's too hard, prove node by
+// node that the difference dies out, add these facts and ask again.
 bool KlMan::SolvePair(vector<lit>& assump, int nBase, const IdVec& U, int uv, int c, int m, int varMu, int& nVars) {
-  const int CONF_FIRST = 1000;  // conflict budget of the plain call
-  const int CONF_NODE = 300;    // ... of one node in the first round
-  const int CONF_TRY = 2000;    // ... of an early attempt of the final call
+  const int CONF_FIRST = 1000;
+  const int CONF_NODE = 300;
+  const int CONF_TRY = 2000;
   int n = (int)U.size();
   lit lMu = toLitCond(varMu, 0);
   assump.resize(nBase + 1);
@@ -747,7 +664,6 @@ bool KlMan::SolvePair(vector<lit>& assump, int nBase, const IdVec& U, int uv, in
   int st = sat_solver_solve(pSat_, assump.data(), assump.data() + assump.size(), CONF_FIRST, 0, 0, 0);
   if (st != l_Undef) return st == l_True;
 
-  // the nodes that do not differ in any pattern with U = u
   SimulateCopy(c, m);
   uint64_t maskU[SIM_WORDS];
   for (int w = 0; w < SIM_WORDS; w++) {
@@ -778,10 +694,10 @@ bool KlMan::SolvePair(vector<lit>& assump, int nBase, const IdVec& U, int uv, in
       bool fTry = false;
       assump[nBase + 1] = toLitCond(varD_[x], 0);
       st = sat_solver_solve(pSat_, assump.data(), assump.data() + assump.size(), budget, 0, 0, 0);
-      if (st == l_False) {  // the node never differs
+      if (st == l_False) {
         cl[0] = lit_neg(lAct), cl[1] = toLitCond(varD_[x], 1);
         sat_solver_addclause(pSat_, cl, cl + 2);
-      } else if (st == l_True) {  // it can differ; if a PO differs as well, the pair is bad
+      } else if (st == l_True) {
         for (int d : drivers_)
           if (sat_solver_var_value(pSat_, varD_[d])) return true;
       } else {
@@ -802,23 +718,8 @@ bool KlMan::SolvePair(vector<lit>& assump, int nBase, const IdVec& U, int uv, in
   }
 }
 
-// Flexibility of the KL cut (U, V).  A pair (u, c) is "bad" (not in the
-// flexibility) iff some input x has U(x) = u and a PO that changes when every
-// fanout of root v_j reads the constant c_j instead of v_j.
-//
-// Copy C' of the network consists of the nodes in the transitive fanout of the
-// roots (that reach a PO); the roots themselves are replaced by the constants
-// (simulation) or by free variables p_j (SAT).
-//   1. The random patterns are simulated on C' for every root value c; each
-//      pattern with a changed PO gives a bad pair.
-//   2. SAT decides the remaining pairs.  Every node of C' has a variable d
-//      with d <-> (the node differs from its copy in C) and d -> (the d of
-//      some fanin), and mu -> (the d of some PO).  The pair (u, c) is bad iff the
-//      formula is satisfiable under the assumptions U = u, p = c and mu = 1.
-//      The value c* that the roots themselves have under U = u is never bad,
-//      and if u cannot be produced at all, no value is bad.
-// All clauses added here contain a new variable, and mu is only assumed, so
-// that the solver can be rolled back to the CNF of the network afterwards.
+// (u, c) is bad if some input gives U = u and a PO flips when the roots are
+// forced to c.  Simulation catches most bad pairs, SAT settles the rest.
 void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks) {
   int n = (int)U.size(), m = (int)V.size();
   int nValues = 1 << m, nLeafValues = 1 << n;
@@ -827,7 +728,6 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
   int i;
   if (pSat_ == NULL) PrepareFlex();
 
-  // transitive fanout of the roots
   int ts = tfoStamp_ = ++stamp_;
   stk_.clear();
   for (int j = 0; j < m; j++) {
@@ -844,7 +744,6 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
         stk_.push_back(y);
       }
   }
-  // only the POs in the fanout of the roots can differ
   IdVec& drivers = drivers_;
   drivers.clear();
   int ps = ++stamp_;
@@ -855,7 +754,6 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
       drivers.push_back(d);
     }
   }
-  // nodes of copy C': the part of the cones of these POs that is in the fanout of the roots
   nodesP_.clear();
   stk_ = drivers;
   for (int j = 0; j < m; j++)
@@ -879,7 +777,6 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
   const vector<int>& rk = rank_;
   sort(nodesP_.begin(), nodesP_.end(), [&rk](int a, int b) { return rk[a] < rk[b]; });
 
-  // 1. simulation
   vector<unsigned> bad((size_t)nLeafValues, 0);
   uint64_t diff[SIM_WORDS];
   for (int c = 0; c < nValues && !drivers.empty(); c++) {
@@ -893,12 +790,11 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
     for (int w = 0; w < SIM_WORDS; w++)
       for (uint64_t bits = diff[w]; bits; bits &= bits - 1) {
         uint64_t low = bits & (~bits + 1);
-        int uv = 0;  // the leaf with the smallest ID is the MSB
+        int uv = 0;
         for (int j = 0; j < n; j++) uv = (uv << 1) | ((sim_[(size_t)U[j] * SIM_WORDS + w] & low) ? 1 : 0);
         bad[uv] |= 1u << c;
       }
   }
-  // the root values that occur together with each leaf value in the patterns
   vector<int> cstar((size_t)nLeafValues, -1);
   for (int w = 0; w < SIM_WORDS; w++)
     for (int b = 0; b < 64; b++) {
@@ -910,14 +806,13 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
       cstar[uv] = c;
     }
 
-  // 2. SAT (not needed if all values but one are known to be bad for every u)
   bool fDone = true;
   for (int uv = 0; uv < nLeafValues; uv++)
     if (CountOnes64(bad[uv]) != nValues - 1) fDone = false;
   if (!fDone && !drivers.empty()) {
     int nVars = nBaseVars_;
     for (int x : nodesP_) {
-      varY_[x] = nVars++;  // for a root: the free variable p_j
+      varY_[x] = nVars++;
       varD_[x] = nVars++;
     }
     int varMu = nVars++;
@@ -927,7 +822,7 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
       lit ly = toLitCond(varY_[x], 0);
       lit lx = toLitCond(varX_[x], 0);
       lit ld = toLitCond(varD_[x], 0);
-      // d <-> (y != x)
+      // d = 1 exactly when the node differs from the original (both directions matter a lot for speed)
       cl[0] = lit_neg(ld), cl[1] = ly, cl[2] = lx;
       sat_solver_addclause(pSat_, cl, cl + 3);
       cl[0] = lit_neg(ld), cl[1] = lit_neg(ly), cl[2] = lit_neg(lx);
@@ -947,43 +842,38 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
       sat_solver_addclause(pSat_, cl, cl + 2);
       cl[0] = ly, cl[1] = lit_neg(la), cl[2] = lit_neg(lb);
       sat_solver_addclause(pSat_, cl, cl + 3);
-      // the node can differ only if a fanin differs
       int nl = 0;
       cl[nl++] = lit_neg(ld);
       if (t0) cl[nl++] = toLitCond(varD_[f0], 0);
       if (t1) cl[nl++] = toLitCond(varD_[f1], 0);
       sat_solver_addclause(pSat_, cl, cl + nl);
     }
-    // mu -> some PO differs
     vector<lit> clause;
     clause.push_back(toLitCond(varMu, 1));
     for (int d : drivers) clause.push_back(toLitCond(varD_[d], 0));
     sat_solver_addclause(pSat_, clause.data(), clause.data() + clause.size());
 
-    // Every undecided pair (u, c) is decided by SAT with U = u, p = c and
-    // mu = 1 assumed: the pair is bad iff the formula is satisfiable.
     vector<lit> assump;
     for (int uv = 0; uv < nLeafValues; uv++) {
       if (CountOnes64(bad[uv]) == nValues - 1) continue;
       assump.clear();
       for (int j = 0; j < n; j++) assump.push_back(toLitCond(varX_[U[j]], !((uv >> (n - 1 - j)) & 1)));
-      if (cstar[uv] < 0) {  // u did not occur in the patterns: can it be produced at all?
+      if (cstar[uv] < 0) {
         if (sat_solver_solve(pSat_, assump.data(), assump.data() + n, 0, 0, 0, 0) != l_True)
-          continue;  // no: everything is allowed
+          continue;
         int c = 0;
         for (int j = 0; j < m; j++) c = (c << 1) | sat_solver_var_value(pSat_, varX_[V[j]]);
         cstar[uv] = c;
       }
-      // U = u implies that the roots have the value c* in copy C; saying so helps the solver
       assump.resize(n + 2 * m);
       for (int j = 0; j < m; j++) assump[n + j] = toLitCond(varX_[V[j]], !((cstar[uv] >> (m - 1 - j)) & 1));
       for (int c = 0; c < nValues; c++) {
-        // forcing the roots to c* changes nothing
         if (c == cstar[uv] || ((bad[uv] >> c) & 1)) continue;
         for (int j = 0; j < m; j++) assump[n + m + j] = toLitCond(varY_[V[j]], !((c >> (m - 1 - j)) & 1));
         if (SolvePair(assump, n + 2 * m, U, uv, c, m, varMu, nVars)) bad[uv] |= 1u << c;
       }
     }
+    // drop this cut's clauses, the network CNF stays
     sat_solver_rollback(pSat_);
   }
 
@@ -992,12 +882,8 @@ void KlMan::ComputeFlex(const IdVec& U, const IdVec& V, vector<unsigned>& masks)
   for (int j = 0; j < m; j++) rootIdx_[V[j]] = -1;
 }
 
-// Prints the KL cut (U, V), where V consists of the forced roots Vmin of the
-// region and of some interior nodes.  masksMin is the flexibility of (U, Vmin).
-// All fanouts of an interior node are in the region, so once the forced roots
-// are replaced by constants, the value of such an extra root does not matter:
-// (u, c) is in the flexibility of (U, V) iff (u, c restricted to Vmin) is in
-// the flexibility of (U, Vmin).
+// The extra roots are interior nodes, so their values don't matter once Vmin
+// is forced: just reuse the masks of (U, Vmin).
 void KlMan::PrintCut(const IdVec& U, const IdVec& V, const IdVec& Vmin, const vector<unsigned>& masksMin) {
   int m = (int)V.size();
   vector<int> cmin((size_t)1 << m, 0);
@@ -1022,8 +908,7 @@ void KlMan::PrintCut(const IdVec& U, const IdVec& V, const IdVec& Vmin, const ve
   printf("\n");
 }
 
-// Prints the KL cuts (U, V) of one region: V consists of the forced roots and
-// of any further region nodes, as long as |V| <= l.
+// same region, any extra region nodes may be roots too (up to l) and the size stays the same
 void KlMan::EmitRec(const IdVec& U, const IdVec& Vmin, const vector<unsigned>& masksMin, const IdVec& extra, size_t pos, IdVec& picked) {
   IdVec V;
   merge(Vmin.begin(), Vmin.end(), picked.begin(), picked.end(), back_inserter(V));
@@ -1058,8 +943,7 @@ void KlMan::EmitRegion(const IdVec& combo) {
 void KlMan::Run() {
   BuildGraph();
   EnumerateCuts();
-  // The maximum size for 1, 2, ..., l roots is computed in this order: the
-  // results of the earlier stages bound the search of the later ones.
+  // l = 1, 2, ... in this order, the earlier answers are bounds for the later ones
   for (L_ = 1; L_ <= l_; L_++) {
     pieces_.clear();
     pool_.clear();
