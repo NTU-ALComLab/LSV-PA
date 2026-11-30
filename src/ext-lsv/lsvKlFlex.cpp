@@ -421,24 +421,31 @@ class KlEnumerator {
 // three ways, cheapest first:
 //  1. By (K2) the roots are functions of the leaves. Their values orig(u) are
 //     always allowed once u is produced.
-//  2. Random simulation: a pattern with U = u proves that u is produced, and
-//     if forcing the roots to c changes a PO under it, c is not allowed.
-//  3. SAT for the remaining questions. Each one first gets a short run of a
-//     shared solver; a hard one is then specialized and proven by fraiging.
+//  2. Simulation: a pattern with U = u proves that u is produced, and if
+//     forcing the roots to c changes a PO under it, c is not allowed. Besides
+//     random patterns, the PI assignments found by SAT are simulated too.
+//  3. SAT for the remaining questions, asked for many leaf values at once:
+//     "is there an x with U(x) in S (and roots forced to c observable)?".
+//     A satisfying x settles the leaf value U(x), which is removed from S
+//     before asking again; UNSAT settles all of S at once. If a set query
+//     exceeds its conflict limit, the leaf values left in S are decided one
+//     by one, where a hard one is specialized and proven by fraiging.
 //
 // Instead of building a miter network per cut, one solver holds the CNF of N
 // (variable = object ID), which plays the role of copy C. For a cut, only the
 // transitive fanout (TFO) of V is added again as copy C', together with mu;
 // the rest of C' is shared with C. These clauses only define fresh variables,
 // so they stay sound for later cuts, and learned clauses about N are reused.
+// The set constraints of a query are guarded by an activation variable,
+// which is fixed to false afterwards.
 
 class FlexEngine {
  public:
-  static const int kWords = 8;  // 512 random patterns.
+  static const int kInitWords = 32;  // 2048 random patterns.
+  static const int kMaxWords = 64;   // Up to 2048 more from SAT models.
 
   explicit FlexEngine(Abc_Ntk_t* pNtk)
       : pNtk_(pNtk), nObjs_(Abc_NtkObjNumMax(pNtk)), rank_(nObjs_, -1),
-        sim_((size_t)nObjs_ * kWords), buf_((size_t)nObjs_ * kWords),
         inTfo_(nObjs_), rootIdx_(nObjs_, -1), copyVar_(nObjs_, -1) {
     Abc_Obj_t* pObj;
     int i;
@@ -448,7 +455,7 @@ class FlexEngine {
       topo_.push_back(pObj);
     }
     Vec_PtrFree(vNodes);
-    Simulate();
+    for (int w = 0; w < kInitWords; ++w) AddSimWord({});
     BuildBaseSolver();
   }
 
@@ -458,8 +465,9 @@ class FlexEngine {
 
   void Print(const KlCut& cut) {
     const int n = cut.U.size(), m = cut.V.size();
-    const int nU = 1 << n;
-    const unsigned full = (1u << (1 << m)) - 1;
+    const int nU = 1 << n, nC = 1 << m;
+    const unsigned full = (1u << nC) - 1;
+    FlushCounterexamples();
     for (int j = 0; j < m; ++j) rootIdx_[cut.V[j]] = j;
     CollectTfo(cut);
 
@@ -472,66 +480,76 @@ class FlexEngine {
     }
 
     // 2. Simulation.
-    std::vector<uint64_t> match((size_t)nU * kWords);
-    std::vector<char> seen(nU, 0);
+    std::vector<uint64_t> match((size_t)nU * nWords_);
+    std::vector<char> produced(nU, 0);
     for (int u = 0; u < nU; ++u) {
-      for (int w = 0; w < kWords; ++w) {
+      for (int w = 0; w < nWords_; ++w) {
         uint64_t x = ~UINT64_C(0);
         for (int i = 0; i < n; ++i) {
-          uint64_t leaf = Sim(cut.U[i])[w];
+          uint64_t leaf = Sim(cut.U[i], w);
           x &= ((u >> (n - 1 - i)) & 1) ? leaf : ~leaf;
         }
-        match[(size_t)u * kWords + w] = x;
-        if (x) seen[u] = 1;
+        match[(size_t)u * nWords_ + w] = x;
+        if (x) produced[u] = 1;
       }
     }
     std::vector<unsigned> refuted(nU, 0);
-    for (int c = 0; c < (1 << m); ++c) {
-      uint64_t diff[kWords];
-      SimulateForced(c, m, diff);
+    std::vector<uint64_t> diff(nWords_);
+    for (int c = 0; c < nC; ++c) {
+      SimulateForced(c, m, diff.data());
       for (int u = 0; u < nU; ++u) {
-        if (!seen[u]) continue;
-        for (int w = 0; w < kWords; ++w)
-          if (match[(size_t)u * kWords + w] & diff[w]) {
+        if (!produced[u]) continue;
+        for (int w = 0; w < nWords_; ++w)
+          if (match[(size_t)u * nWords_ + w] & diff[w]) {
             refuted[u] |= 1u << c;
             break;
           }
       }
     }
 
-    // 3. SAT for the rest. mask[u] holds the proven allowed values, todo[u]
-    // the values still to be decided.
+    // 3. SAT. mask[u] holds the proven allowed values, todo[u] the values
+    // still to be decided for a produced u.
     std::vector<unsigned> mask(nU, 0), todo(nU, 0);
+    std::vector<char> unknown(nU, 0);  // Not yet known whether produced.
     bool needSat = false;
     for (int u = 0; u < nU; ++u) {
-      if (seen[u]) {
+      if (produced[u]) {
         mask[u] = 1u << orig[u];
         todo[u] = full & ~refuted[u] & ~mask[u];
+      } else {
+        unknown[u] = 1;
       }
-      if (!seen[u] || todo[u]) needSat = true;
+      if (unknown[u] || todo[u]) needSat = true;
     }
     if (needSat) {
       AddCopy(cut);
+      auto becomesProduced = [&](int u) {
+        mask[u] = 1u << orig[u];
+        todo[u] = full & ~mask[u];
+      };
+      // Which of the unknown leaf values are produced?
+      std::vector<char> set = unknown;
+      bool proven = DecideSet(cut, set, -1, [&](int u) { becomesProduced(u); });
       for (int u = 0; u < nU; ++u) {
-        std::vector<int> lits;
-        for (int i = 0; i < n; ++i)  // u_1 (smallest ID) is the MSB.
-          lits.push_back(Abc_Var2Lit(cut.U[i], !((u >> (n - 1 - i)) & 1)));
-        if (!seen[u]) {
-          if (Decide(lits, cut, u, -1, orig[u]) == l_False) {
-            mask[u] = full;  // u is never produced.
-            continue;
-          }
-          mask[u] = 1u << orig[u];
-          todo[u] = full & ~mask[u];
-        }
-        for (int c = 0; c < (1 << m); ++c) {
-          if (!((todo[u] >> c) & 1)) continue;
-          std::vector<int> a = lits;
-          for (int j = 0; j < m; ++j)
-            a.push_back(Abc_Var2Lit(rootVar_[j], !((c >> (m - 1 - j)) & 1)));
-          a.push_back(Abc_Var2Lit(muVar_, 0));
+        if (!set[u]) continue;
+        if (proven || Decide(cut, u, -1, orig[u]) == l_False)
+          mask[u] = full;  // u is never produced.
+        else
+          becomesProduced(u);
+      }
+      // For each c, under which produced leaf values is it observable?
+      for (int c = 0; c < nC; ++c) {
+        std::vector<char> setC(nU, 0);
+        bool any = false;
+        for (int u = 0; u < nU; ++u)
+          if ((todo[u] >> c) & 1) setC[u] = 1, any = true;
+        if (!any) continue;
+        bool provenC = DecideSet(cut, setC, c, [](int) {});
+        for (int u = 0; u < nU; ++u) {
+          if (!setC[u]) continue;
           // UNSAT: no PI assignment producing u notices roots forced to c.
-          if (Decide(a, cut, u, c, orig[u]) == l_False) mask[u] |= 1u << c;
+          if (provenC || Decide(cut, u, c, orig[u]) == l_False)
+            mask[u] |= 1u << c;
         }
       }
     }
@@ -546,32 +564,63 @@ class FlexEngine {
   }
 
  private:
-  uint64_t* Sim(int id) { return &sim_[(size_t)id * kWords]; }
+  // --- Simulation (word-major: word w of object id at w * nObjs_ + id) ---
 
-  static void AndWords(uint64_t* out, const uint64_t* a, int ca,
-                       const uint64_t* b, int cb) {
-    uint64_t ma = ca ? ~UINT64_C(0) : 0, mb = cb ? ~UINT64_C(0) : 0;
-    for (int w = 0; w < kWords; ++w) out[w] = (a[w] ^ ma) & (b[w] ^ mb);
+  uint64_t Sim(int id, int w) const { return sim_[(size_t)w * nObjs_ + id]; }
+
+  uint64_t NextRandom() {  // splitmix64
+    uint64_t z = (rng_ += UINT64_C(0x9E3779B97F4A7C15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return z ^ (z >> 31);
   }
 
-  void Simulate() {
-    uint64_t state = UINT64_C(0x5EED5EED12345678);
-    auto next = [&state]() {  // splitmix64
-      uint64_t z = (state += UINT64_C(0x9E3779B97F4A7C15));
-      z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-      z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
-      return z ^ (z >> 31);
-    };
-    std::fill_n(Sim(Abc_ObjId(Abc_AigConst1(pNtk_))), kWords, ~UINT64_C(0));
+  // Appends a word of 64 patterns: the given PI assignments (at most 64,
+  // indexed by CI order) followed by random ones.
+  void AddSimWord(const std::vector<std::vector<char>>& patterns) {
+    const int w = nWords_++;
+    sim_.resize((size_t)nWords_ * nObjs_);
+    buf_.resize((size_t)nWords_ * nObjs_);
+    uint64_t* s = &sim_[(size_t)w * nObjs_];
+    s[Abc_ObjId(Abc_AigConst1(pNtk_))] = ~UINT64_C(0);
     Abc_Obj_t* pObj;
     int i;
     Abc_NtkForEachCi(pNtk_, pObj, i) {
-      uint64_t* s = Sim(Abc_ObjId(pObj));
-      for (int w = 0; w < kWords; ++w) s[w] = next();
+      uint64_t word = NextRandom();
+      for (size_t b = 0; b < patterns.size(); ++b) {
+        uint64_t bit = UINT64_C(1) << b;
+        word = patterns[b][i] ? (word | bit) : (word & ~bit);
+      }
+      s[Abc_ObjId(pObj)] = word;
     }
-    for (Abc_Obj_t* p : topo_)
-      AndWords(Sim(Abc_ObjId(p)), Sim(Abc_ObjFaninId0(p)), Abc_ObjFaninC0(p),
-               Sim(Abc_ObjFaninId1(p)), Abc_ObjFaninC1(p));
+    for (Abc_Obj_t* p : topo_) {
+      uint64_t a = s[Abc_ObjFaninId0(p)], b = s[Abc_ObjFaninId1(p)];
+      if (Abc_ObjFaninC0(p)) a = ~a;
+      if (Abc_ObjFaninC1(p)) b = ~b;
+      s[Abc_ObjId(p)] = a & b;
+    }
+  }
+
+  // Simulates the PI assignments found by SAT since the last cut.
+  void FlushCounterexamples() {
+    size_t pos = 0;
+    while (pos < cexes_.size() && nWords_ < kMaxWords) {
+      size_t end = std::min(cexes_.size(), pos + 64);
+      AddSimWord(std::vector<std::vector<char>>(cexes_.begin() + pos,
+                                                cexes_.begin() + end));
+      pos = end;
+    }
+    cexes_.clear();
+  }
+
+  void RecordCounterexample() {
+    if (nWords_ >= kMaxWords) return;
+    std::vector<char> x(Abc_NtkCiNum(pNtk_));
+    Abc_Obj_t* pObj;
+    int i;
+    Abc_NtkForEachCi(pNtk_, pObj, i)
+      x[i] = (char)sat_solver_var_value(pSat_, Abc_ObjId(pObj));
+    cexes_.push_back(x);
   }
 
   // Collects the AND nodes in the TFO of V (except the roots) in topological
@@ -604,30 +653,32 @@ class FlexEngine {
     });
   }
 
-  // Simulated values in N[V <- c]; valid after SimulateForced.
-  const uint64_t* Forced(int id) {
-    int j = rootIdx_[id];
-    if (j >= 0) return forced_[j];
-    if (inTfo_.Has(id)) return &buf_[(size_t)id * kWords];
-    return Sim(id);
-  }
-
   // diff[w]: patterns under which forcing the roots to c changes a PO.
   void SimulateForced(int c, int m, uint64_t* diff) {
-    for (int j = 0; j < m; ++j)
-      std::fill_n(forced_[j], kWords,
-                  ((c >> (m - 1 - j)) & 1) ? ~UINT64_C(0) : 0);
-    for (Abc_Obj_t* p : tfo_)
-      AndWords(&buf_[(size_t)Abc_ObjId(p) * kWords],
-               Forced(Abc_ObjFaninId0(p)), Abc_ObjFaninC0(p),
-               Forced(Abc_ObjFaninId1(p)), Abc_ObjFaninC1(p));
-    std::fill_n(diff, kWords, 0);
-    for (Abc_Obj_t* pCo : cos_) {
-      int d = Abc_ObjFaninId0(pCo);
-      const uint64_t *a = Sim(d), *b = Forced(d);
-      for (int w = 0; w < kWords; ++w) diff[w] |= a[w] ^ b[w];
+    for (int w = 0; w < nWords_; ++w) {
+      const uint64_t* s = &sim_[(size_t)w * nObjs_];
+      uint64_t* f = &buf_[(size_t)w * nObjs_];
+      // Values in N[V <- c].
+      auto forced = [&](int id) -> uint64_t {
+        int j = rootIdx_[id];
+        if (j >= 0) return ((c >> (m - 1 - j)) & 1) ? ~UINT64_C(0) : 0;
+        return inTfo_.Has(id) ? f[id] : s[id];
+      };
+      for (Abc_Obj_t* p : tfo_) {
+        uint64_t a = forced(Abc_ObjFaninId0(p)), b = forced(Abc_ObjFaninId1(p));
+        if (Abc_ObjFaninC0(p)) a = ~a;
+        if (Abc_ObjFaninC1(p)) b = ~b;
+        f[Abc_ObjId(p)] = a & b;
+      }
+      diff[w] = 0;
+      for (Abc_Obj_t* pCo : cos_) {
+        int d = Abc_ObjFaninId0(pCo);
+        diff[w] |= s[d] ^ forced(d);
+      }
     }
   }
+
+  // --- SAT ---
 
   void AddClause(std::vector<int> lits) {
     sat_solver_addclause(pSat_, lits.data(), lits.data() + lits.size());
@@ -637,6 +688,12 @@ class FlexEngine {
     AddClause({Abc_LitNot(out), a});
     AddClause({Abc_LitNot(out), b});
     AddClause({out, Abc_LitNot(a), Abc_LitNot(b)});
+  }
+
+  int NewVar() {
+    int v = sat_solver_nvars(pSat_);
+    sat_solver_setnvars(pSat_, v + 1);
+    return v;
   }
 
   void BuildBaseSolver() {
@@ -690,12 +747,78 @@ class FlexEngine {
     AddClause(big);  // mu -> some PO differs; mu = 0 if no PO is affected.
   }
 
+  // Assumption literals U = u.
+  static std::vector<int> LeafLits(const KlCut& cut, int u) {
+    const int n = cut.U.size();
+    std::vector<int> lits;
+    for (int i = 0; i < n; ++i)  // u_1 (smallest ID) is the MSB.
+      lits.push_back(Abc_Var2Lit(cut.U[i], !((u >> (n - 1 - i)) & 1)));
+    return lits;
+  }
+
+  // Assumption literals p = c and mu = 1.
+  void AppendForcedLits(std::vector<int>& lits, int c, int m) {
+    for (int j = 0; j < m; ++j)
+      lits.push_back(Abc_Var2Lit(rootVar_[j], !((c >> (m - 1 - j)) & 1)));
+    lits.push_back(Abc_Var2Lit(muVar_, 0));
+  }
+
+  // Clause "t -> U != u".
+  static std::vector<int> BlockLeafValue(const KlCut& cut, int u, int t) {
+    const int n = cut.U.size();
+    std::vector<int> lits(1, Abc_Var2Lit(t, 1));
+    for (int i = 0; i < n; ++i)
+      lits.push_back(Abc_Var2Lit(cut.U[i], (u >> (n - 1 - i)) & 1));
+    return lits;
+  }
+
+  // Asks repeatedly for an x with U(x) in set (and, if c >= 0, with the
+  // roots forced to c observable). Each found leaf value is removed from set
+  // and passed to onFound. Returns true if no x exists for the rest of set,
+  // false if the conflict limit was reached first.
+  template <typename OnFound>
+  bool DecideSet(const KlCut& cut, std::vector<char>& set, int c,
+                 OnFound onFound) {
+    const int kConfLimit = 20000;
+    const int n = cut.U.size(), m = cut.V.size();
+    bool any = false;
+    for (int u = 0; u < (1 << n); ++u) any |= set[u] != 0;
+    if (!any) return true;
+    int t = NewVar();
+    for (int u = 0; u < (1 << n); ++u)
+      if (!set[u]) AddClause(BlockLeafValue(cut, u, t));
+    std::vector<int> assumps(1, Abc_Var2Lit(t, 0));
+    if (c >= 0) AppendForcedLits(assumps, c, m);
+    bool proven = false;
+    while (true) {
+      int r = sat_solver_solve(pSat_, assumps.data(),
+                               assumps.data() + assumps.size(), kConfLimit, 0,
+                               0, 0);
+      if (r == l_False) {
+        proven = true;
+        break;
+      }
+      if (r != l_True) break;
+      int u = 0;
+      for (int i = 0; i < n; ++i)
+        u = (u << 1) | sat_solver_var_value(pSat_, cut.U[i]);
+      assert(set[u]);
+      RecordCounterexample();
+      set[u] = 0;
+      onFound(u);
+      AddClause(BlockLeafValue(cut, u, t));
+    }
+    AddClause({Abc_Var2Lit(t, 1)});  // Retire the activation variable.
+    return proven;
+  }
+
   // Asks whether U = u can be produced (c < 0), or whether forcing the roots
   // to c can be observed under U = u. Easy questions are answered by the
   // shared solver; the rest go to a miter specialized to (u, c).
-  int Decide(std::vector<int>& lits, const KlCut& cut, int u, int c,
-             int cOrig) {
+  int Decide(const KlCut& cut, int u, int c, int cOrig) {
     const int kConfLimit = 2000;
+    std::vector<int> lits = LeafLits(cut, u);
+    if (c >= 0) AppendForcedLits(lits, c, cut.V.size());
     int r = sat_solver_solve(pSat_, lits.data(), lits.data() + lits.size(),
                              kConfLimit, 0, 0, 0);
     if (r != l_Undef) return r;
@@ -778,8 +901,10 @@ class FlexEngine {
   int nObjs_;
   std::vector<Abc_Obj_t*> topo_;
   std::vector<int> rank_;
+  int nWords_ = 0;
   std::vector<uint64_t> sim_, buf_;
-  uint64_t forced_[4][kWords];  // l <= 4 roots.
+  uint64_t rng_ = UINT64_C(0x5EED5EED12345678);
+  std::vector<std::vector<char>> cexes_;  // PI assignments found by SAT.
   Marks inTfo_;
   std::vector<int> rootIdx_, copyVar_, rootVar_;
   std::vector<Abc_Obj_t*> tfo_, cos_;
