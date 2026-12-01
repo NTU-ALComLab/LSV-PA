@@ -13,11 +13,13 @@ typedef std::vector<std::vector<std::vector<unsigned int>>> NtkCuts_t;
 static int Lsv_CommandPrintNodes(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutTruthTable(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutBddSize(Abc_Frame_t* pAbc, int argc, char** argv);
+int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv);  // lsvKlFlex.cpp
 
 void init(Abc_Frame_t* pAbc) {
   Cmd_CommandAdd(pAbc, "LSV", "lsv_print_nodes", Lsv_CommandPrintNodes, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_tt", Lsv_CommandCutTruthTable, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_bddsize", Lsv_CommandCutBddSize, 0);
+  Cmd_CommandAdd(pAbc, "LSV", "lsv_kl_flex", Lsv_CommandKlFlex, 0);
 }
 
 void destroy(Abc_Frame_t* pAbc) {}
