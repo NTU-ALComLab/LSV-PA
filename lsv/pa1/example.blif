@@ -1,10 +1,11 @@
 .model example
 .inputs x0 x1 x2
 .outputs y0
-.names x0 x1 A
-10 1
+.names x0 x2 A
+11 1
 .names x1 x2 B
 11 1
 .names A B y0
-10 1
+1- 1
+-1 1
 .end
