@@ -6,11 +6,15 @@
 #include "bdd/cudd/cudd.h"
 #endif
 
+#include "sat/bsat/satSolver.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
+#include <utility>
 #include <vector>
 
 ABC_NAMESPACE_IMPL_START
@@ -42,11 +46,13 @@ static DdNode* Lsv_BddBuildRec(DdManager* dd, Abc_Obj_t* pObj, std::map<int, DdN
 static int Lsv_BddSizeCompute(Abc_Obj_t* pRoot, const Lsv_Cut_t& cut);
 #endif
 static void Lsv_CutPrintBddSizeAll(Abc_Ntk_t* pNtk, const Lsv_NodeCuts_t& nodeCuts);
+static int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv);
 
 void init(Abc_Frame_t* pAbc) {
   Cmd_CommandAdd(pAbc, "LSV", "lsv_print_nodes", Lsv_CommandPrintNodes, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_tt", Lsv_CommandCutTruthTable, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_bddsize", Lsv_CommandCutBddSize, 0);
+  Cmd_CommandAdd(pAbc, "LSV", "lsv_kl_flex", Lsv_CommandKlFlex, 0);
 }
 
 void destroy(Abc_Frame_t* pAbc) {}
@@ -425,6 +431,449 @@ static int Lsv_CommandCutBddSize(Abc_Frame_t* pAbc, int argc, char** argv) {
   Lsv_NodeCuts_t nodeCuts;
   Lsv_CutEnumNtk(pNtk, k, nodeCuts);
   Lsv_CutPrintBddSizeAll(pNtk, nodeCuts);
+  return 0;
+}
+
+// ============================================================================
+// PA2: lsv_kl_flex <k> <l>
+//
+// A KL cut (U, V) is described by one (root, cut) pair per root v, where the
+// cut C_v is the set of leaves reached from v when the traversal stops at U,
+// and the region Reg(v, C_v) is the set of nodes visited from v (excluding the
+// leaves).  Every KL cut has exactly one such "canonical" description, and a
+// set of pairs is canonical iff no leaf of U lies inside any region.  Then:
+//   * the cut region is R = union of regions, its size is |R|,
+//   * (K2) holds automatically, the reachability half of (K3) holds because
+//     every enumerated cut is reached from its root,
+//   * (K3) still needs every leaf to reach a PI avoiding the other leaves,
+//   * (K4) needs every non-root node of R to have all fanouts inside R.
+// Pairs are sorted by region size, and the search is a branch-and-bound over
+// sets of pairs: |R| grows by at most |Reg| per pair added.
+// ============================================================================
+
+namespace {
+
+struct Lsv_KlPair_t {
+  int root;
+  std::vector<int> leaves;  // ascending IDs
+  std::vector<int> region;  // nodes reached from root stopping at leaves (incl. root)
+};
+
+class Lsv_KlEnum {
+ public:
+  Lsv_KlEnum(Abc_Ntk_t* pNtk, int k, int l) : pNtk_(pNtk), k_(k), l_(l) {
+    nObjs_ = Abc_NtkObjNumMax(pNtk);
+    regCount_.assign(nObjs_, 0);
+    leafCount_.assign(nObjs_, 0);
+    rootMark_.assign(nObjs_, 0);
+    visStamp_.assign(nObjs_, 0);
+    blockStamp_.assign(nObjs_, 0);
+  }
+
+  void Run() {
+    BuildOrder();
+    EnumerateCuts();
+    BuildPairs();
+    best_ = 0;
+    // Iterative deepening on the number of roots: each round seeds the bound
+    // of the next one with a size that is known to be achievable.
+    for (int lim = 1; lim <= l_; ++lim) {
+      results_.clear();
+      lim_ = lim;
+      Search(0, 0);
+    }
+  }
+
+  const std::vector<int>& Order() const { return order_; }
+  const std::set<std::pair<std::vector<int>, std::vector<int>>>& Results() const {
+    return results_;
+  }
+
+ private:
+  Abc_Ntk_t* pNtk_;
+  int k_, l_, lim_ = 0;
+  int nObjs_;
+  std::vector<int> order_;  // AND nodes in topological order
+  std::vector<std::vector<std::vector<int>>> cuts_;
+  std::vector<Lsv_KlPair_t> pairs_;
+
+  std::vector<int> regCount_, leafCount_;
+  std::vector<char> rootMark_;
+  std::vector<int> rList_, uList_, vList_;
+
+  std::vector<int> visStamp_, blockStamp_;
+  int visCur_ = 0, blockCur_ = 0;
+  std::vector<int> stack_;
+
+  int best_ = 0;
+  std::set<std::pair<std::vector<int>, std::vector<int>>> results_;
+
+  Abc_Obj_t* Obj(int id) const { return Abc_NtkObj(pNtk_, id); }
+
+  void BuildOrder() {
+    Vec_Ptr_t* vNodes = Abc_AigDfs(pNtk_, 1, 0);
+    Abc_Obj_t* pObj;
+    int i;
+    Vec_PtrForEachEntry(Abc_Obj_t*, vNodes, pObj, i) {
+      if (Abc_AigNodeIsAnd(pObj)) {
+        order_.push_back(Abc_ObjId(pObj));
+      }
+    }
+    Vec_PtrFree(vNodes);
+  }
+
+  // All k-feasible cuts of every node (including the trivial cut).
+  void EnumerateCuts() {
+    cuts_.assign(nObjs_, {});
+    Abc_Obj_t* pObj;
+    int i;
+    Abc_NtkForEachCi(pNtk_, pObj, i) { cuts_[Abc_ObjId(pObj)] = {{(int)Abc_ObjId(pObj)}}; }
+    cuts_[Abc_ObjId(Abc_AigConst1(pNtk_))] = {{}};
+
+    std::vector<int> merged;
+    for (int id : order_) {
+      Abc_Obj_t* pNode = Obj(id);
+      const auto& c0s = cuts_[Abc_ObjFaninId0(pNode)];
+      const auto& c1s = cuts_[Abc_ObjFaninId1(pNode)];
+      std::vector<std::vector<int>> list;
+      list.push_back({id});
+      for (const auto& c0 : c0s) {
+        for (const auto& c1 : c1s) {
+          merged.clear();
+          size_t a = 0, b = 0;
+          bool ok = true;
+          while (a < c0.size() || b < c1.size()) {
+            int x;
+            if (b == c1.size() || (a < c0.size() && c0[a] < c1[b])) {
+              x = c0[a++];
+            } else if (a == c0.size() || c1[b] < c0[a]) {
+              x = c1[b++];
+            } else {
+              x = c0[a++];
+              ++b;
+            }
+            merged.push_back(x);
+            if ((int)merged.size() > k_) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) list.push_back(merged);
+        }
+      }
+      std::sort(list.begin(), list.end());
+      list.erase(std::unique(list.begin(), list.end()), list.end());
+      cuts_[id] = std::move(list);
+    }
+  }
+
+  // Does node u reach a PI along a path that avoids every blocked node
+  // (blockStamp_ == blockCur_)?  u itself is not checked against the block.
+  bool ReachesPi(int u) {
+    Abc_Obj_t* pU = Obj(u);
+    if (Abc_ObjIsCi(pU)) return true;
+    if (!Abc_AigNodeIsAnd(pU)) return false;
+    ++visCur_;
+    stack_.clear();
+    stack_.push_back(Abc_ObjFaninId1(pU));
+    stack_.push_back(Abc_ObjFaninId0(pU));
+    while (!stack_.empty()) {
+      int id = stack_.back();
+      stack_.pop_back();
+      if (visStamp_[id] == visCur_) continue;
+      visStamp_[id] = visCur_;
+      if (blockStamp_[id] == blockCur_) continue;
+      Abc_Obj_t* p = Obj(id);
+      if (Abc_ObjIsCi(p)) return true;
+      if (!Abc_AigNodeIsAnd(p)) continue;
+      stack_.push_back(Abc_ObjFaninId1(p));
+      stack_.push_back(Abc_ObjFaninId0(p));
+    }
+    return false;
+  }
+
+  void BuildPairs() {
+    for (int v : order_) {
+      for (const auto& cut : cuts_[v]) {
+        if (cut.size() == 1 && cut[0] == v) continue;  // trivial cut: v would be a leaf
+        // Region traversal from v, stopping at the leaves.
+        ++blockCur_;
+        for (int u : cut) blockStamp_[u] = blockCur_;
+        ++visCur_;
+        Lsv_KlPair_t pair;
+        pair.root = v;
+        pair.leaves = cut;
+        int nLeavesReached = 0;
+        bool ok = true;
+        stack_.clear();
+        stack_.push_back(v);
+        while (!stack_.empty()) {
+          int id = stack_.back();
+          stack_.pop_back();
+          if (visStamp_[id] == visCur_) continue;
+          visStamp_[id] = visCur_;
+          if (blockStamp_[id] == blockCur_) {
+            ++nLeavesReached;
+            continue;
+          }
+          Abc_Obj_t* p = Obj(id);
+          if (!Abc_AigNodeIsAnd(p)) {
+            if (Abc_ObjIsCi(p)) ok = false;  // not a cut (cannot happen)
+            continue;
+          }
+          pair.region.push_back(id);
+          stack_.push_back(Abc_ObjFaninId0(p));
+          stack_.push_back(Abc_ObjFaninId1(p));
+        }
+        if (!ok || nLeavesReached != (int)cut.size()) continue;
+        // (K3) is monotone in U: a leaf blocked by the other leaves of this
+        // cut stays blocked in any union containing it.
+        bool k3 = true;
+        for (int u : cut) {
+          blockStamp_[u] = 0;
+          bool r = ReachesPi(u);
+          blockStamp_[u] = blockCur_;
+          if (!r) {
+            k3 = false;
+            break;
+          }
+        }
+        if (!k3) continue;
+        std::sort(pair.region.begin(), pair.region.end());
+        pairs_.push_back(std::move(pair));
+      }
+    }
+    std::stable_sort(pairs_.begin(), pairs_.end(),
+                     [](const Lsv_KlPair_t& a, const Lsv_KlPair_t& b) {
+                       return a.region.size() > b.region.size();
+                     });
+  }
+
+  bool TryAdd(const Lsv_KlPair_t& p) {
+    if (rootMark_[p.root]) return false;
+    int nNew = 0;
+    for (int u : p.leaves) {
+      if (regCount_[u]) return false;  // leaf inside the region: not canonical
+      if (!leafCount_[u]) ++nNew;
+    }
+    if ((int)uList_.size() + nNew > k_) return false;
+    for (int w : p.region) {
+      if (leafCount_[w]) return false;  // a leaf inside the new region
+    }
+    for (int u : p.leaves) {
+      if (leafCount_[u]++ == 0) uList_.push_back(u);
+    }
+    for (int w : p.region) {
+      if (regCount_[w]++ == 0) rList_.push_back(w);
+    }
+    rootMark_[p.root] = 1;
+    vList_.push_back(p.root);
+    return true;
+  }
+
+  void Remove(const Lsv_KlPair_t& p, size_t rSize, size_t uSize) {
+    for (int u : p.leaves) --leafCount_[u];
+    for (int w : p.region) --regCount_[w];
+    rootMark_[p.root] = 0;
+    vList_.pop_back();
+    rList_.resize(rSize);
+    uList_.resize(uSize);
+  }
+
+  void Evaluate() {
+    const int size = (int)rList_.size();
+    if (size < best_) return;
+    // (K4): signals leave the cut only through its roots.
+    for (int w : rList_) {
+      if (rootMark_[w]) continue;
+      Abc_Obj_t* pW = Obj(w);
+      Abc_Obj_t* pF;
+      int i;
+      Abc_ObjForEachFanout(pW, pF, i) {
+        if (!Abc_AigNodeIsAnd(pF) || !regCount_[Abc_ObjId(pF)]) return;
+      }
+    }
+    // (K3): every leaf reaches a PI avoiding the other leaves.
+    ++blockCur_;
+    for (int u : uList_) blockStamp_[u] = blockCur_;
+    for (int u : uList_) {
+      if (!ReachesPi(u)) return;
+    }
+    if (size > best_) {
+      best_ = size;
+      results_.clear();
+    }
+    std::vector<int> roots = vList_, leaves = uList_;
+    std::sort(roots.begin(), roots.end());
+    std::sort(leaves.begin(), leaves.end());
+    results_.emplace(std::move(roots), std::move(leaves));
+  }
+
+  void Search(size_t start, int depth) {
+    if (depth == lim_) return;
+    const long r = lim_ - depth;
+    for (size_t q = start; q < pairs_.size(); ++q) {
+      const Lsv_KlPair_t& p = pairs_[q];
+      if ((long)rList_.size() + r * (long)p.region.size() < best_) break;
+      const size_t rSize = rList_.size(), uSize = uList_.size();
+      if (!TryAdd(p)) continue;
+      Evaluate();
+      Search(q + 1, depth + 1);
+      Remove(p, rSize, uSize);
+    }
+  }
+};
+
+// Flexibility of one KL cut via a SAT miter (copy C' only duplicates TFO(V)).
+static void Lsv_KlComputeFlex(Abc_Ntk_t* pNtk, const std::vector<int>& order,
+                              const std::vector<int>& roots, const std::vector<int>& leaves,
+                              std::vector<unsigned>& masks) {
+  const int nObjs = Abc_NtkObjNumMax(pNtk);
+  const int n = (int)leaves.size();
+  const int m = (int)roots.size();
+  const unsigned full = (m >= 5) ? 0xFFFFFFFFu : ((1u << (1u << m)) - 1u);
+  masks.assign(1u << n, full);
+
+  // Transitive fanout of the roots.
+  std::vector<char> inTfo(nObjs, 0), isRoot(nObjs, 0);
+  for (int v : roots) inTfo[v] = isRoot[v] = 1;
+  for (int id : order) {
+    Abc_Obj_t* p = Abc_NtkObj(pNtk, id);
+    if (inTfo[Abc_ObjFaninId0(p)] || inTfo[Abc_ObjFaninId1(p)]) inTfo[id] = 1;
+  }
+
+  // POs whose function may change.
+  std::vector<Abc_Obj_t*> affected;
+  Abc_Obj_t* pObj;
+  int i;
+  Abc_NtkForEachPo(pNtk, pObj, i) {
+    if (inTfo[Abc_ObjFaninId0(pObj)]) affected.push_back(pObj);
+  }
+  if (affected.empty()) return;  // forcing the roots is never observable
+
+  // Nodes needed in copy C: TFI of the affected PO drivers and of the leaves.
+  std::vector<char> need(nObjs, 0);
+  std::vector<int> stack;
+  for (Abc_Obj_t* pPo : affected) stack.push_back(Abc_ObjFaninId0(pPo));
+  for (int u : leaves) stack.push_back(u);
+  while (!stack.empty()) {
+    int id = stack.back();
+    stack.pop_back();
+    if (need[id]) continue;
+    need[id] = 1;
+    Abc_Obj_t* p = Abc_NtkObj(pNtk, id);
+    if (Abc_AigNodeIsAnd(p)) {
+      stack.push_back(Abc_ObjFaninId0(p));
+      stack.push_back(Abc_ObjFaninId1(p));
+    }
+  }
+
+  // Variable assignment.
+  int nVars = 0;
+  std::vector<int> varC(nObjs, -1), varP(nObjs, -1);
+  for (int id = 0; id < nObjs; ++id) {
+    if (need[id]) varC[id] = nVars++;
+  }
+  std::vector<int> pVars(m);
+  for (int j = 0; j < m; ++j) {
+    pVars[j] = nVars++;
+    varP[roots[j]] = pVars[j];
+  }
+  for (int id : order) {
+    if (inTfo[id] && need[id] && !isRoot[id]) varP[id] = nVars++;
+  }
+  std::vector<int> xorVars;
+  for (size_t j = 0; j < affected.size(); ++j) xorVars.push_back(nVars++);
+  const int muVar = nVars++;
+
+  auto varOfP = [&](int id) { return inTfo[id] ? varP[id] : varC[id]; };
+
+  sat_solver* pSat = sat_solver_new();
+  sat_solver_setnvars(pSat, nVars);
+  const int constId = Abc_ObjId(Abc_AigConst1(pNtk));
+  if (need[constId]) sat_solver_add_const(pSat, varC[constId], 0);
+  for (int id : order) {
+    if (!need[id]) continue;
+    Abc_Obj_t* p = Abc_NtkObj(pNtk, id);
+    const int f0 = Abc_ObjFaninId0(p), f1 = Abc_ObjFaninId1(p);
+    sat_solver_add_and(pSat, varC[id], varC[f0], varC[f1], Abc_ObjFaninC0(p),
+                       Abc_ObjFaninC1(p), 0);
+    if (inTfo[id] && !isRoot[id]) {
+      sat_solver_add_and(pSat, varP[id], varOfP(f0), varOfP(f1), Abc_ObjFaninC0(p),
+                         Abc_ObjFaninC1(p), 0);
+    }
+  }
+  std::vector<lit> clause;
+  clause.push_back(toLitCond(muVar, 1));
+  for (size_t j = 0; j < affected.size(); ++j) {
+    const int drv = Abc_ObjFaninId0(affected[j]);
+    sat_solver_add_xor(pSat, xorVars[j], varC[drv], varOfP(drv), 0);
+    clause.push_back(toLitCond(xorVars[j], 0));
+  }
+  sat_solver_addclause(pSat, clause.data(), clause.data() + clause.size());
+
+  std::vector<lit> assume(n + m + 1);
+  for (unsigned uVal = 0; uVal < (1u << n); ++uVal) {
+    for (int j = 0; j < n; ++j) {
+      const int bit = (uVal >> (n - 1 - j)) & 1;
+      assume[j] = toLitCond(varC[leaves[j]], !bit);
+    }
+    int status = sat_solver_solve(pSat, assume.data(), assume.data() + n, 0, 0, 0, 0);
+    if (status != l_True) continue;  // u never produced: everything allowed
+    unsigned mask = 0;
+    for (unsigned cVal = 0; cVal < (1u << m); ++cVal) {
+      for (int j = 0; j < m; ++j) {
+        const int bit = (cVal >> (m - 1 - j)) & 1;
+        assume[n + j] = toLitCond(pVars[j], !bit);
+      }
+      assume[n + m] = toLitCond(muVar, 0);
+      status = sat_solver_solve(pSat, assume.data(), assume.data() + n + m + 1, 0, 0, 0, 0);
+      if (status == l_False) mask |= (1u << cVal);
+    }
+    masks[uVal] = mask;
+  }
+  sat_solver_delete(pSat);
+}
+
+}  // namespace
+
+static int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv) {
+  Abc_Ntk_t* pNtk = Abc_FrameReadNtk(pAbc);
+  if (!pNtk) {
+    Abc_Print(-1, "Empty network.\n");
+    return 1;
+  }
+  if (!Abc_NtkIsStrash(pNtk)) {
+    Abc_Print(-1, "This command works only for AIGs (run \"strash\").\n");
+    return 1;
+  }
+  if (argc != 3) {
+    Abc_Print(-2, "usage: lsv_kl_flex <k> <l>\n");
+    return 1;
+  }
+  const int k = atoi(argv[1]);
+  const int l = atoi(argv[2]);
+  if (k < 1 || l < 1 || l > 4 || k > 12) {
+    Abc_Print(-1, "Invalid parameters k = %d, l = %d.\n", k, l);
+    return 1;
+  }
+
+  Lsv_KlEnum klEnum(pNtk, k, l);
+  klEnum.Run();
+
+  std::vector<unsigned> masks;
+  for (const auto& cut : klEnum.Results()) {
+    const std::vector<int>& roots = cut.first;
+    const std::vector<int>& leaves = cut.second;
+    Lsv_KlComputeFlex(pNtk, klEnum.Order(), roots, leaves, masks);
+    for (size_t j = 0; j < roots.size(); ++j) printf(j ? " %d" : "%d", roots[j]);
+    printf(":");
+    for (int u : leaves) printf(" %d", u);
+    printf(":");
+    for (unsigned mask : masks) printf(" %X", mask);
+    printf("\n");
+  }
+  fflush(stdout);
   return 0;
 }
 
