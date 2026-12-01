@@ -1,0 +1,19 @@
+.model example
+
+.inputs a b c
+.outputs z
+
+# n5 = a AND c
+.names a c n5
+11 1
+
+# n6 = b AND c
+.names b c n6
+11 1
+
+# z = n5 OR n6
+.names n5 n6 z
+1- 1
+-1 1
+
+.end
