@@ -5,6 +5,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <utility>
 #include <cstdint>
 #include <set>
 #include <unordered_map>
@@ -41,9 +42,44 @@ static std::vector<int> Lsv_UnionLeaves(const std::vector<int>& a,
   return out;
 }
 
+std::vector<Abc_Obj_t*> Lsv_TopoAnds(Abc_Ntk_t* pNtk) {
+  std::vector<Abc_Obj_t*> order;
+  std::vector<char> done(Abc_NtkObjNumMax(pNtk), 0);
+  std::vector<std::pair<Abc_Obj_t*, int>> stack;  // (node, fanins pushed)
+  Abc_Obj_t* pRoot;
+  int i;
+  Abc_AigForEachAnd(pNtk, pRoot, i) {
+    if (done[Abc_ObjId(pRoot)]) {
+      continue;
+    }
+    stack.push_back({pRoot, 0});
+    while (!stack.empty()) {
+      Abc_Obj_t* pObj = stack.back().first;
+      if (done[Abc_ObjId(pObj)]) {
+        stack.pop_back();
+        continue;
+      }
+      if (stack.back().second == 0) {
+        stack.back().second = 1;
+        for (int f = 0; f < 2; f++) {
+          Abc_Obj_t* pFanin = Abc_ObjFanin(pObj, f);
+          if (Abc_AigNodeIsAnd(pFanin) && !done[Abc_ObjId(pFanin)]) {
+            stack.push_back({pFanin, 0});
+          }
+        }
+        continue;
+      }
+      done[Abc_ObjId(pObj)] = 1;
+      order.push_back(pObj);
+      stack.pop_back();
+    }
+  }
+  return order;
+}
+
 // Leaf sets only. A cut's function is evaluated later with these leaves free,
 // so a leaf is not expanded into its own fanins.
-static void Lsv_EnumerateLeaves(
+void Lsv_EnumerateLeaves(
     Abc_Ntk_t* pNtk, int k,
     std::vector<std::vector<std::vector<int>>>& cuts) {
   cuts.assign(Abc_NtkObjNumMax(pNtk), {});
@@ -57,8 +93,7 @@ static void Lsv_EnumerateLeaves(
     cuts[Abc_ObjId(pCi)].push_back({(int)Abc_ObjId(pCi)});
   }
 
-  Abc_Obj_t* pNode;
-  Abc_AigForEachAnd(pNtk, pNode, i) {
+  for (Abc_Obj_t* pNode : Lsv_TopoAnds(pNtk)) {
     std::vector<std::vector<int>>& nodeCuts = cuts[Abc_ObjId(pNode)];
     std::set<std::vector<int>> seen;
     nodeCuts.push_back({(int)Abc_ObjId(pNode)});
