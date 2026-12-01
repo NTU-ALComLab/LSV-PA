@@ -17,11 +17,13 @@ using namespace std;
 static int Lsv_CommandPrintNodes(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutTt(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutBdd(Abc_Frame_t* pAbc, int argc, char** argv);
+void Lsv_KlFlexInit(Abc_Frame_t* pAbc);  // lsvKlFlex.cpp (PA2)
 
 void init(Abc_Frame_t* pAbc) {
   Cmd_CommandAdd(pAbc, "LSV", "lsv_print_nodes", Lsv_CommandPrintNodes, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_tt", Lsv_CommandCutTt, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_bddsize", Lsv_CommandCutBdd, 0);
+  Lsv_KlFlexInit(pAbc);
 }
 
 void destroy(Abc_Frame_t* pAbc) {}
@@ -301,10 +303,14 @@ int Lsv_CommandCutTt(Abc_Frame_t* pAbc, int argc, char** argv) {
     Abc_NtkForEachNode(pNtk, pObj, i) {
         ComputeCutsRec(pObj, k, all_cuts);
     }
-    
+
+    vector<uint64_t> tt_map(Abc_NtkObjNumMax(pNtk), 0);
+    vector<bool> visited(Abc_NtkObjNumMax(pNtk), false);
+    vector<int> visited_nodes;
+
     Abc_NtkForEachNode(pNtk, pObj, i) {
         if (Abc_ObjIsCi(pObj) || Abc_ObjIsCo(pObj) || My_ObjIsConstant(pObj)) continue;
-        
+
         int node_id = Abc_ObjId(pObj);
         for (const auto& cut : all_cuts[node_id]) {
             if (cut.nodes.size() == 0) continue;
