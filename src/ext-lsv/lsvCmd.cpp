@@ -132,57 +132,49 @@ int Lsv_CommandCut_TT(Abc_Frame_t *pAbc, int argc, char **argv)
     return 0;
 }
 
+// Enumerate every cut of at most k leaves for each object, leaves ascending
 std::vector<std::vector<std::vector<unsigned int>>> CutEnumeration(Abc_Ntk_t *pNtk, int k)
 {
-    std::vector<std::vector<std::vector<unsigned int>>> cuts_of_node;
-    cuts_of_node.resize(Abc_NtkObjNumMax(pNtk));
+    std::vector<std::vector<std::vector<unsigned int>>> cutsOfNode(Abc_NtkObjNumMax(pNtk));
 
+    // A CI has only its trivial cut
     Abc_Obj_t *pObj;
     int i;
     Abc_NtkForEachCi(pNtk, pObj, i)
     {
-        // For each primary input, we can consider it as a cut of size 1
         unsigned int id = Abc_ObjId(pObj);
         Debug_Print(2, "Primary input: Id = %d, name = %s\n", id, Abc_ObjName(pObj));
-        cuts_of_node[id].push_back({id});
+        cutsOfNode[id].push_back({id});
     }
 
+    // A node has its trivial cut plus each distinct merge of fanin cuts within k leaves
     Abc_NtkForEachNode(pNtk, pObj, i)
     {
-        // perform cut enumeration for the node pObj within cut size k
-        // and compute the truth table for each cut
         unsigned int id = Abc_ObjId(pObj);
-        Abc_Obj_t *p0 = Abc_ObjFanin0(pObj);
-        Abc_Obj_t *p1 = Abc_ObjFanin1(pObj);
-        unsigned int id0 = Abc_ObjId(p0);
-        unsigned int id1 = Abc_ObjId(p1);
-
+        int id0 = Abc_ObjFaninId0(pObj);
+        int id1 = Abc_ObjFaninId1(pObj);
         Debug_Print(2, "Performing cut enumeration for node %s (Id = %d) with fanins: %d, %d\n", Abc_ObjName(pObj), id, id0, id1);
 
-        cuts_of_node[id].push_back({id});
-        for (const auto &cut0 : cuts_of_node[id0])
+        std::vector<std::vector<unsigned int>> &cuts = cutsOfNode[id];
+        cuts.push_back({id});
+        for (const auto &cut0 : cutsOfNode[id0])
         {
-            for (const auto &cut1 : cuts_of_node[id1])
+            for (const auto &cut1 : cutsOfNode[id1])
             {
-                std::vector<unsigned int> merged_cut;
-
-                std::set_union(cut0.begin(), cut0.end(),
-                               cut1.begin(), cut1.end(),
-                               std::back_inserter(merged_cut));
-
-                // Only add the merged cut if its size is <= k and it's not already in the cuts_of_node[id]
-                if (merged_cut.size() <= k &&
-                    std::find(cuts_of_node[id].begin(), cuts_of_node[id].end(),
-                              merged_cut) == cuts_of_node[id].end())
+                std::vector<unsigned int> merged;
+                std::set_union(cut0.begin(), cut0.end(), cut1.begin(), cut1.end(),
+                               std::back_inserter(merged));
+                if (merged.size() <= static_cast<size_t>(k) &&
+                    std::find(cuts.begin(), cuts.end(), merged) == cuts.end())
                 {
-                    cuts_of_node[id].push_back(merged_cut);
+                    cuts.push_back(std::move(merged));
                 }
             }
         }
-        Debug_Print(2, "Total cuts found: %zu\n", cuts_of_node[id].size());
-        Print_Cut(cuts_of_node[id]);
+        Debug_Print(2, "Total cuts found: %zu\n", cuts.size());
+        Print_Cut(cuts);
     }
-    return cuts_of_node;
+    return cutsOfNode;
 }
 
 static unsigned long long TTOfCut(Abc_Obj_t *pObj, const std::vector<unsigned int> &cut) {
@@ -336,11 +328,11 @@ static DdNode* BddOfCut(DdManager *dd, Abc_Obj_t *pObj, const std::vector<unsign
 }
 
 struct KlCut {
-    std::vector<unsigned int> V; // roots (ascending ID)
-    std::vector<unsigned int> U; // leaves (ascending ID)
-    int size;                    // roots plus interior nodes
+    std::vector<unsigned int> V; // roots, ascending ID
+    std::vector<unsigned int> U; // leaves, ascending ID
 };
 
+// True if two ascending lists share an element
 static bool HasIntersection(const std::vector<unsigned int> &a,
                             const std::vector<unsigned int> &b) {
     size_t i = 0, j = 0;
@@ -352,23 +344,44 @@ static bool HasIntersection(const std::vector<unsigned int> &a,
     return false;
 }
 
-// Advance an epoch counter, clearing stamps when it wraps
-static void NextEpoch(uint32_t &epoch, std::vector<uint32_t> &stamps) {
-    if (++epoch == 0) {
-        std::fill(stamps.begin(), stamps.end(), 0);
-        epoch = 1;
-    }
-}
+// Set of object IDs that empties in constant time by advancing an epoch
+class StampSet {
+public:
+    explicit StampSet(size_t n) : stamps(n, 0) {}
 
+    void Clear() {
+        if (++epoch == 0) {
+            std::fill(stamps.begin(), stamps.end(), 0);
+            epoch = 1;
+        }
+    }
+    bool Contains(int id) const { return stamps[id] == epoch; }
+    // Return false if id was already present
+    bool Insert(int id) {
+        if (stamps[id] == epoch) return false;
+        stamps[id] = epoch;
+        return true;
+    }
+
+private:
+    std::vector<uint32_t> stamps;
+    uint32_t epoch = 1;
+};
+
+// Find all maximum KL cuts with at most k leaves and l roots
 class KlCutSearch {
 public:
-    KlCutSearch(Abc_Ntk_t *pNtk, const std::vector<unsigned int> &internalIds,
+    KlCutSearch(Abc_Ntk_t *pNtk, const std::vector<Abc_Obj_t *> &nodes,
                 const std::vector<std::vector<std::vector<unsigned int>>> &cutsOfNode, int k, int l)
-        : pNtk(pNtk), internalIds(internalIds), k(k), l(l) {
+        : pNtk(pNtk), nodes(nodes), k(k), l(l),
+          leafCuts(Abc_NtkObjNumMax(pNtk)), sizeCuts(k + 1),
+          leafBufs(l + 1), candBufs(l + 1),
+          roleOf(Abc_NtkObjNumMax(pNtk), NONE), hasRole(Abc_NtkObjNumMax(pNtk)),
+          seen(Abc_NtkObjNumMax(pNtk)), reached(Abc_NtkObjNumMax(pNtk)) {
         // Flatten nontrivial cuts in search order, by root position then cut order
-        for (size_t i = 0; i < internalIds.size(); ++i) {
+        for (size_t i = 0; i < nodes.size(); ++i) {
             nodeStart.push_back(static_cast<int>(flatCuts.size()));
-            unsigned int v = internalIds[i];
+            unsigned int v = Abc_ObjId(nodes[i]);
             for (const auto &cut : cutsOfNode[v]) {
                 if (cut.size() == 1 && cut[0] == v) continue; // leaves and roots must be disjoint
                 flatCuts.push_back(&cut);
@@ -378,62 +391,29 @@ public:
         nodeStart.push_back(static_cast<int>(flatCuts.size()));
 
         // Index cuts by each leaf and by size, each list ascending
-        const size_t numObjs = Abc_NtkObjNumMax(pNtk);
-        leafCuts.resize(numObjs);
-        sizeCuts.resize(k + 1);
         for (size_t f = 0; f < flatCuts.size(); ++f) {
             for (unsigned int leaf : *flatCuts[f]) leafCuts[leaf].push_back(static_cast<int>(f));
             sizeCuts[flatCuts[f]->size()].push_back(static_cast<int>(f));
         }
         hits.assign(flatCuts.size(), 0);
-
-        roleStamp.assign(numObjs, 0);
-        seenStamp.assign(numObjs, 0);
-        reachStamp.assign(numObjs, 0);
-        roleOf.assign(numObjs, NONE);
-        leafBufs.resize(l + 1);
-        candBufs.resize(l + 1);
     }
 
-    void Dfs(int startIdx, const std::vector<unsigned int> &curU) {
-        if (!curV.empty()) {
-            int sz = CutSize(curV, curU);
-            if (sz >= 0 && sz >= maxSize) {
-                if (sz > maxSize) {
-                    maxSize = sz;
-                    bestCuts.clear();
-                    bestSeen.clear();
-                }
-                // The same pair can be reached through different cuts, keep it once
-                if (bestSeen.insert({curV, curU}).second) bestCuts.push_back({curV, curU, sz});
-            }
-        }
-
-        if (static_cast<int>(curV.size()) == l) return;
-
-        std::vector<int> &cands = candBufs[curV.size()];
-        Collect(startIdx, curU, cands);
-        std::vector<unsigned int> &nextU = leafBufs[curV.size() + 1];
-        for (int f : cands) {
-            int i = flatPos[f];
-            curV.push_back(internalIds[i]);
-            nextU.clear();
-            std::set_union(curU.begin(), curU.end(), flatCuts[f]->begin(), flatCuts[f]->end(),
-                           std::back_inserter(nextU));
-            if (!HasIntersection(curV, nextU)) Dfs(i + 1, nextU); // leaves and roots must be disjoint
-            curV.pop_back();
-        }
+    // Return all maximum KL cuts in search order
+    const std::vector<KlCut> &Run() {
+        Search(0, {});
+        return bestCuts;
     }
-
-    std::vector<KlCut> bestCuts;
 
 private:
-    // Fixed inputs
+    enum : uint8_t { NONE, LEAF, ROOT, INTERIOR };
+
+    // Fixed inputs, nodes are in topological order
     Abc_Ntk_t *pNtk;
-    const std::vector<unsigned int> &internalIds;
+    const std::vector<Abc_Obj_t *> &nodes;
     int k, l;
 
-    // Nontrivial cuts in search order, with the position of their root
+    // Nontrivial cuts in search order with the node position of their root,
+    // indexed by leaf and by size
     std::vector<const std::vector<unsigned int> *> flatCuts;
     std::vector<int> flatPos, nodeStart;
     std::vector<std::vector<int>> leafCuts, sizeCuts;
@@ -444,22 +424,51 @@ private:
     std::vector<std::vector<unsigned int>> leafBufs;
     std::vector<std::vector<int>> candBufs;
 
-    // Scratch for CutSize, a stamp is valid only when it equals the current epoch
-    enum : uint8_t { NONE, LEAF, ROOT, INTERIOR };
-    uint32_t epoch = 0, reachEpoch = 0;
-    std::vector<uint32_t> roleStamp, seenStamp, reachStamp;
+    // Scratch for CutSize
     std::vector<uint8_t> roleOf;
+    StampSet hasRole, seen, reached;
     std::vector<int> stack;
     std::vector<unsigned int> interior;
 
-    // Pairs already in bestCuts
-    std::set<std::pair<std::vector<unsigned int>, std::vector<unsigned int>>> bestSeen;
-
-    // Search state
+    // Search state and results
     std::vector<unsigned int> curV;
     int maxSize = 0;
+    std::vector<KlCut> bestCuts;
+    std::set<std::pair<std::vector<unsigned int>, std::vector<unsigned int>>> bestSeen;
 
-    // Cuts of roots from position startIdx on whose union with curU has at most k leaves, in search order
+    // Add roots from node position startIdx on to curV, with curU as the current leaves
+    void Search(int startIdx, const std::vector<unsigned int> &curU) {
+        if (!curV.empty()) Record(curU);
+        if (static_cast<int>(curV.size()) == l) return;
+
+        std::vector<int> &cands = candBufs[curV.size()];
+        Collect(startIdx, curU, cands);
+        std::vector<unsigned int> &nextU = leafBufs[curV.size() + 1];
+        for (int f : cands) {
+            int i = flatPos[f];
+            curV.push_back(Abc_ObjId(nodes[i]));
+            nextU.clear();
+            std::set_union(curU.begin(), curU.end(), flatCuts[f]->begin(), flatCuts[f]->end(),
+                           std::back_inserter(nextU));
+            if (!HasIntersection(curV, nextU)) Search(i + 1, nextU); // leaves and roots must be disjoint
+            curV.pop_back();
+        }
+    }
+
+    // Keep curV and curU if they form a KL cut of maximum size so far
+    void Record(const std::vector<unsigned int> &curU) {
+        int size = CutSize(curV, curU);
+        if (size < 0 || size < maxSize) return;
+        if (size > maxSize) {
+            maxSize = size;
+            bestCuts.clear();
+            bestSeen.clear();
+        }
+        // The same pair can be reached through different cuts, keep it once
+        if (bestSeen.insert({curV, curU}).second) bestCuts.push_back({curV, curU});
+    }
+
+    // Cuts of roots from node position startIdx on whose union with curU has at most k leaves, in search order
     void Collect(int startIdx, const std::vector<unsigned int> &curU, std::vector<int> &cands) {
         cands.clear();
         const int first = nodeStart[startIdx];
@@ -484,8 +493,8 @@ private:
         }
 
         // Cuts sharing no leaf with curU fit if small enough
-        for (int sz = 1; sz <= room; ++sz) {
-            for (auto it = from(sizeCuts[sz]); it != sizeCuts[sz].end(); ++it) {
+        for (int size = 1; size <= room; ++size) {
+            for (auto it = from(sizeCuts[size]); it != sizeCuts[size].end(); ++it) {
                 if (hits[*it] == 0) cands.push_back(*it);
             }
         }
@@ -494,22 +503,21 @@ private:
         std::sort(cands.begin(), cands.end());
     }
 
-    uint8_t Role(int id) const { return roleStamp[id] == epoch ? roleOf[id] : NONE; }
-    void SetRole(int id, uint8_t r) {
-        roleStamp[id] = epoch;
-        roleOf[id] = r;
+    uint8_t Role(int id) const { return hasRole.Contains(id) ? roleOf[id] : NONE; }
+    void SetRole(int id, uint8_t role) {
+        hasRole.Insert(id);
+        roleOf[id] = role;
     }
 
     // True if a CI is reachable below leaf u without passing another leaf
     bool ReachesPi(unsigned int u) {
-        NextEpoch(reachEpoch, reachStamp);
+        reached.Clear();
         Abc_Obj_t *pU = Abc_NtkObj(pNtk, u);
         stack.assign({Abc_ObjFaninId0(pU), Abc_ObjFaninId1(pU)});
         while (!stack.empty()) {
             int id = stack.back();
             stack.pop_back();
-            if (reachStamp[id] == reachEpoch || Role(id) == LEAF) continue;
-            reachStamp[id] = reachEpoch;
+            if (Role(id) == LEAF || !reached.Insert(id)) continue;
 
             Abc_Obj_t *pNode = Abc_NtkObj(pNtk, id);
             if (Abc_ObjIsCi(pNode)) return true;
@@ -521,14 +529,14 @@ private:
         return false;
     }
 
-    // Return cut size if K2 K3 K4 hold, otherwise -1
+    // Return cut size, roots plus interior nodes, if K2 K3 K4 hold, otherwise -1
     int CutSize(const std::vector<unsigned int> &V, const std::vector<unsigned int> &U) {
-        NextEpoch(epoch, roleStamp);
-        if (epoch == 1) std::fill(seenStamp.begin(), seenStamp.end(), 0); // shares epoch, clear on wrap
+        hasRole.Clear();
+        seen.Clear();
         for (unsigned int u : U) SetRole(u, LEAF);
         for (unsigned int v : V) {
             SetRole(v, ROOT);
-            seenStamp[v] = epoch;
+            seen.Insert(v);
         }
 
         // Check K2 and collect interior nodes by walking from roots toward PIs
@@ -546,16 +554,13 @@ private:
                 interior.push_back(id);
             }
             for (int f : {Abc_ObjFaninId0(pNode), Abc_ObjFaninId1(pNode)}) {
-                if (seenStamp[f] != epoch) {
-                    seenStamp[f] = epoch;
-                    stack.push_back(f);
-                }
+                if (seen.Insert(f)) stack.push_back(f);
             }
         }
 
         // Every leaf must be reached from the roots
         for (unsigned int u : U) {
-            if (seenStamp[u] != epoch) return -1;
+            if (!seen.Contains(u)) return -1;
         }
 
         // Check K4, interior fanouts must stay inside the cut
@@ -564,8 +569,8 @@ private:
             Abc_Obj_t *pFanout;
             int i;
             Abc_ObjForEachFanout(pNode, pFanout, i) {
-                uint8_t r = Role(Abc_ObjId(pFanout));
-                if (r != ROOT && r != INTERIOR) return -1; // fanout escapes the cut, violates K4
+                uint8_t role = Role(Abc_ObjId(pFanout));
+                if (role != ROOT && role != INTERIOR) return -1; // fanout escapes the cut, violates K4
             }
         }
 
@@ -580,18 +585,15 @@ private:
     }
 };
 
-static void ComputeAndPrintFlexibility(Abc_Ntk_t *pNtk,
-                                       const std::vector<Abc_Obj_t *> &topoNodes,
-                                       const KlCut &cut) {
-    const int n = static_cast<int>(cut.U.size());
-    const int m = static_cast<int>(cut.V.size());
-    const int numCis = Abc_NtkCiNum(pNtk);
-
-    // Build miter of copy C and copy Cp where roots of Cp are free inputs
+// Miter with PIs for the CIs then the roots, and POs for the leaves then a diff output
+// that is 1 when driving the roots from the new PIs changes any original PO
+static Abc_Ntk_t *BuildKlMiter(Abc_Ntk_t *pNtk, const std::vector<Abc_Obj_t *> &nodes,
+                               const KlCut &cut) {
     Abc_Ntk_t *pMiter = Abc_NtkAlloc(ABC_NTK_STRASH, ABC_FUNC_AIG, 1);
     Abc_NtkSetName(pMiter, Extra_UtilStrsav("kl_miter"));
     Abc_Aig_t *pMan = static_cast<Abc_Aig_t *>(pMiter->pManFunc);
 
+    // Copy C is the original logic, copy Cp has the roots replaced by new PIs
     std::vector<Abc_Obj_t *> mapC(Abc_NtkObjNumMax(pNtk), nullptr), mapCp(mapC);
     mapC[0] = mapCp[0] = Abc_AigConst1(pMiter);
 
@@ -606,7 +608,7 @@ static void ComputeAndPrintFlexibility(Abc_Ntk_t *pNtk,
     auto child = [](const std::vector<Abc_Obj_t *> &map, Abc_Obj_t *pNode, int k) {
         return Abc_ObjNotCond(map[Abc_ObjFaninId(pNode, k)], Abc_ObjFaninC(pNode, k));
     };
-    for (Abc_Obj_t *pNode : topoNodes) {
+    for (Abc_Obj_t *pNode : nodes) {
         unsigned int id = Abc_ObjId(pNode);
         mapC[id] = Abc_AigAnd(pMan, child(mapC, pNode, 0), child(mapC, pNode, 1));
         if (!mapCp[id]) {
@@ -614,25 +616,35 @@ static void ComputeAndPrintFlexibility(Abc_Ntk_t *pNtk,
         }
     }
 
-    // POs for leaves, then miter output which is 1 when any output differs
     for (unsigned int u : cut.U) Abc_ObjAddFanin(Abc_NtkCreatePo(pMiter), mapC[u]);
     Abc_Obj_t *pDiff = Abc_ObjNot(Abc_AigConst1(pMiter));
     Abc_NtkForEachPo(pNtk, pObj, i) {
         pDiff = Abc_AigOr(pMan, pDiff, Abc_AigXor(pMan, child(mapC, pObj, 0), child(mapCp, pObj, 0)));
     }
     Abc_ObjAddFanin(Abc_NtkCreatePo(pMiter), pDiff);
+    return pMiter;
+}
 
-    // Convert to CNF and load into SAT solver
+// Print the roots, the leaves, and for each leaf assignment the mask of root values
+// that keep every PO unchanged, all values when the leaf assignment is unreachable
+static void ComputeAndPrintFlexibility(Abc_Ntk_t *pNtk, const std::vector<Abc_Obj_t *> &nodes,
+                                       const KlCut &cut) {
+    const int n = static_cast<int>(cut.U.size());
+    const int m = static_cast<int>(cut.V.size());
+    const int numCis = Abc_NtkCiNum(pNtk);
+
+    Abc_Ntk_t *pMiter = BuildKlMiter(pNtk, nodes, cut);
     Aig_Man_t *pAig = Abc_NtkToDar(pMiter, 0, 0);
+    Abc_NtkDelete(pMiter);
+
+    // Keep every PO as a free CNF variable so leaves and diff can be assumed
     Cnf_Dat_t *pCnf = Cnf_Derive(pAig, n + 1);
     sat_solver *pSat = static_cast<sat_solver *>(Cnf_DataWriteIntoSolver(pCnf, 1, 0));
-
     std::vector<int> varU, varP;
     for (int j = 0; j < n; ++j) varU.push_back(pCnf->pVarNums[Aig_ManCo(pAig, j)->Id]);
     for (int j = 0; j < m; ++j) varP.push_back(pCnf->pVarNums[Aig_ManCi(pAig, numCis + j)->Id]);
     const int varDiff = pCnf->pVarNums[Aig_ManCo(pAig, n)->Id];
 
-    // Print roots and leaves
     auto printIds = [](const std::vector<unsigned int> &ids) {
         for (size_t j = 0; j < ids.size(); ++j) Abc_Print(1, "%s%u", j ? " " : "", ids[j]);
         Abc_Print(1, ": ");
@@ -653,7 +665,6 @@ static void ComputeAndPrintFlexibility(Abc_Ntk_t *pNtk,
                                 0, 0, 0, 0) == l_False;
     };
 
-    // For each leaf assignment, mark root values that never change any output
     const unsigned int numRootVals = 1U << m;
     const uint64_t allAllowed = numRootVals >= 64 ? ~0ULL : (1ULL << numRootVals) - 1;
     for (unsigned int uVal = 0; uVal < (1U << n); ++uVal) {
@@ -677,7 +688,6 @@ static void ComputeAndPrintFlexibility(Abc_Ntk_t *pNtk,
     if (pSat) sat_solver_delete(pSat);
     Cnf_DataFree(pCnf);
     Aig_ManStop(pAig);
-    Abc_NtkDelete(pMiter);
 }
 
 static int Lsv_CommandKL_Flex(Abc_Frame_t *pAbc, int argc, char **argv) {
@@ -692,46 +702,33 @@ static int Lsv_CommandKL_Flex(Abc_Frame_t *pAbc, int argc, char **argv) {
         return 1;
     }
 
-    int k = atoi(argv[1]);
-    if (k <= 0) {
-        Abc_Print(-1, "k must be a positive integer.\n");
+    const int k = atoi(argv[1]);
+    const int l = atoi(argv[2]);
+    if (k <= 0 || l <= 0) {
+        Abc_Print(-1, "k and l must be positive integers.\n");
         return 1;
     }
 
-    int l = atoi(argv[2]);
-    if (l <= 0) {
-        Abc_Print(-1, "l must be a positive integer.\n");
-        return 1;
-    }
-
-    // check if the network is an AIG
     if (!Abc_NtkIsStrash(pNtk)) {
         Abc_Print(-1, "The network is not an AIG.\n");
         return 1;
     }
 
-    // perform KL-Flex algorithm on the network with cut sizes k and l
-    Debug_Print(2, "Performing KL-Flex algorithm on the network with cut sizes %d and %d\n", k, l);
+    Debug_Print(2, "Running KL-Flex with k = %d and l = %d\n", k, l);
 
-    // KL Cut enumeration for each l nodes in the network
-    // AIG node IDs are topological, so ID order serves both lists
-    std::vector<Abc_Obj_t *> topoNodes;
-    std::vector<unsigned int> internalIds;
+    // Internal nodes in ID order, which is topological in a strashed AIG
+    std::vector<Abc_Obj_t *> nodes;
     Abc_Obj_t *pObj;
     int i;
     Abc_NtkForEachNode(pNtk, pObj, i) {
-        topoNodes.push_back(pObj);
-        internalIds.push_back(Abc_ObjId(pObj));
+        nodes.push_back(pObj);
     }
 
-    // Enumerate k-feasible cuts and search maximum KL cuts
-    auto cutsOfNode = CutEnumeration(pNtk, k);
-    KlCutSearch search(pNtk, internalIds, cutsOfNode, k, l);
-    search.Dfs(0, {});
-
-    // Compute and print flexibility for each maximum KL cut
-    for (const auto &cut : search.bestCuts) {
-        ComputeAndPrintFlexibility(pNtk, topoNodes, cut);
+    // Find all maximum KL cuts, then print the flexibility of each
+    const auto cutsOfNode = CutEnumeration(pNtk, k);
+    KlCutSearch search(pNtk, nodes, cutsOfNode, k, l);
+    for (const KlCut &cut : search.Run()) {
+        ComputeAndPrintFlexibility(pNtk, nodes, cut);
     }
 
     return 0;
