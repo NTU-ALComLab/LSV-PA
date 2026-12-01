@@ -110,14 +110,14 @@ static DdNode* Lsv_BddBuildNode(
     DdNode* left =
         Lsv_BddBuildLiteral(
             pDd,
-            Abc_ObjFanin(pRegular, 0),
+            Abc_ObjChild0(pRegular),
             cut,
             variables);
 
     DdNode* right =
         Lsv_BddBuildLiteral(
             pDd,
-            Abc_ObjFanin(pRegular, 1),
+            Abc_ObjChild1(pRegular),
             cut,
             variables);
 

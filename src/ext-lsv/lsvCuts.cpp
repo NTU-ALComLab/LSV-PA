@@ -107,16 +107,5 @@ const Lsv_CutList& Lsv_ComputeCuts(
     }
   }
 
-  std::sort(
-      cuts.begin(),
-      cuts.end(),
-      [](const Lsv_Cut& a, const Lsv_Cut& b) {
-        if (a.size() != b.size()) {
-          return a.size() < b.size();
-        }
-
-        return a < b;
-      });
-
   return cuts;
 }
