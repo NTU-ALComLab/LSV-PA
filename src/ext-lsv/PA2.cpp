@@ -412,7 +412,7 @@ static std::vector<uint64_t> computeKLCutFlexibility(Abc_Ntk_t * pNtk, KLCut & c
             continue;
         }
 
-        // observability check: can any p make mu = 1 under U = u?
+        // can any p make mu = 1 under U = u?
         assump[n] = Abc_Var2Lit(varMu, 0);
         int statusUMu = sat_solver_solve(pSat, assump.data(), assump.data() + n + 1, 0, 0, 0, 0);
         if (statusUMu == l_False) {
