@@ -14,12 +14,47 @@
 #include <functional>
 #include <limits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
-// This file implements cut storage, union, truth-table simulation, and Shannon expansion.
-// ABC provides the command interface and AIG access; CUDD provides general BDD operations.
+// Merge sorted leaf sets and stop as soon as the union exceeds the limit.
+bool Lsv_MergeCuts(const Lsv_Cut& left, const Lsv_Cut& right,
+                   unsigned cut_limit, Lsv_Cut& merged) {
+  merged.clear();
+  unsigned left_position = 0;
+  unsigned right_position = 0;
+
+  while (left_position < left.size() || right_position < right.size()) {
+    int next_leaf;
+    if (left_position == left.size()) {
+      next_leaf = right[right_position];
+      ++right_position;
+    } else if (right_position == right.size()) {
+      next_leaf = left[left_position];
+      ++left_position;
+    } else if (left[left_position] < right[right_position]) {
+      next_leaf = left[left_position];
+      ++left_position;
+    } else if (right[right_position] < left[left_position]) {
+      next_leaf = right[right_position];
+      ++right_position;
+    } else {
+      next_leaf = left[left_position];
+      ++left_position;
+      ++right_position;
+    }
+
+    if (merged.size() == cut_limit) {
+      return false;
+    }
+    merged.push_back(next_leaf);
+  }
+  return true;
+}
+
 namespace {
 
+using Cut = Lsv_Cut;
 constexpr unsigned kMaxCutInputs = 6;
 
 enum class CutOutput {
@@ -27,73 +62,16 @@ enum class CutOutput {
   BddSize,
 };
 
-// Active leaves have strictly increasing IDs; unused slots are ignored in equality and hashing.
-struct Cut {
-  unsigned size = 0;
-  int leaves[kMaxCutInputs] = {};
-
-  bool operator==(const Cut& other) const {
-    if (size != other.size) {
-      return false;
-    }
-    return std::equal(leaves, leaves + size, other.leaves);
-  }
-};
-
 struct CutHash {
   std::size_t operator()(const Cut& cut) const {
-    std::size_t hash = cut.size;
-    for (unsigned leaf_index = 0; leaf_index < cut.size; ++leaf_index) {
-      const std::size_t leaf_hash = std::hash<int>()(cut.leaves[leaf_index]);
+    std::size_t hash = cut.size();
+    for (int leaf : cut) {
+      const std::size_t leaf_hash = std::hash<int>()(leaf);
       hash ^= leaf_hash + 0x9e3779b9u + (hash << 6) + (hash >> 2);
     }
     return hash;
   }
 };
-
-Cut UnitCut(int node_id) {
-  Cut cut;
-  cut.size = 1;
-  cut.leaves[0] = node_id;
-  return cut;
-}
-
-// Merge sorted leaf sets with two cursors, inserting each ID once.
-// Reset the output and reject unions larger than k; edge polarity does not affect leaves.
-bool MergeCuts(const Cut& left, const Cut& right, unsigned cut_limit,
-               Cut& merged) {
-  merged = Cut();
-  unsigned left_position = 0;
-  unsigned right_position = 0;
-
-  while (left_position < left.size || right_position < right.size) {
-    int next_leaf;
-    if (left_position == left.size) {
-      next_leaf = right.leaves[right_position];
-      ++right_position;
-    } else if (right_position == right.size) {
-      next_leaf = left.leaves[left_position];
-      ++left_position;
-    } else if (left.leaves[left_position] < right.leaves[right_position]) {
-      next_leaf = left.leaves[left_position];
-      ++left_position;
-    } else if (right.leaves[right_position] < left.leaves[left_position]) {
-      next_leaf = right.leaves[right_position];
-      ++right_position;
-    } else {
-      next_leaf = left.leaves[left_position];
-      ++left_position;
-      ++right_position;
-    }
-
-    if (merged.size == cut_limit) {
-      return false;
-    }
-    merged.leaves[merged.size] = next_leaf;
-    ++merged.size;
-  }
-  return true;
-}
 
 // n inputs require 2^n output bits; handle six inputs separately to avoid shifting by 64.
 std::uint64_t TruthMask(unsigned input_count) {
@@ -145,10 +123,14 @@ class CutEngine {
     return cuts_by_node_[node_id];
   }
 
+  std::vector<std::vector<Cut>> TakeCuts() {
+    return std::move(cuts_by_node_);
+  }
+
   bool ComputeTruthTable(Abc_Obj_t* root, const Cut& cut,
                          std::uint64_t& truth) {
     BeginSimulationGeneration();
-    const std::uint64_t active_mask = TruthMask(cut.size);
+    const std::uint64_t active_mask = TruthMask(cut.size());
     InitializeCutBoundary(cut, active_mask);
 
     // Mark every cut leaf first so all reconvergent paths stop at the same boundary.
@@ -226,7 +208,7 @@ class CutEngine {
     int input_index;
     Abc_NtkForEachCi(network_, input, input_index) {
       const int input_id = Abc_ObjId(input);
-      cuts_by_node_[input_id].push_back(UnitCut(input_id));
+      cuts_by_node_[input_id].push_back(Cut{input_id});
       cuts_complete_[input_id] = true;
     }
 
@@ -276,13 +258,14 @@ class CutEngine {
 
     // Emit the unit cut first, then consider every pair of fanin cuts.
     // Reject only oversized or duplicate leaf sets; do not prune dominated cuts or limit their count.
-    const Cut unit = UnitCut(node_id);
+    const Cut unit{node_id};
     node_cuts.push_back(unit);
     seen_cuts.insert(unit);
+    Cut merged;
+    merged.reserve(cut_limit_);
     for (const Cut& left_cut : cuts_by_node_[left_id]) {
       for (const Cut& right_cut : cuts_by_node_[right_id]) {
-        Cut merged;
-        if (!MergeCuts(left_cut, right_cut, cut_limit_, merged)) {
+        if (!Lsv_MergeCuts(left_cut, right_cut, cut_limit_, merged)) {
           continue;
         }
         const bool is_new_cut = seen_cuts.insert(merged).second;
@@ -314,9 +297,9 @@ class CutEngine {
     simulation_generations_[constant_id] = current_generation_;
 
     // Use the actual leaf count, with k only as an upper bound; each leaf is an independent input.
-    for (unsigned leaf_index = 0; leaf_index < cut.size; ++leaf_index) {
-      const int leaf_id = cut.leaves[leaf_index];
-      simulation_values_[leaf_id] = input_truth_tables_[cut.size][leaf_index];
+    for (unsigned leaf_index = 0; leaf_index < cut.size(); ++leaf_index) {
+      const int leaf_id = cut[leaf_index];
+      simulation_values_[leaf_id] = input_truth_tables_[cut.size()][leaf_index];
       simulation_generations_[leaf_id] = current_generation_;
     }
   }
@@ -443,8 +426,8 @@ void PrintCutResult(int root_id, const Cut& cut, CutOutput output,
   // Format: root: increasing leaf IDs: value; an empty cut has an empty leaf field.
   // Print truth tables as uppercase hexadecimal without 0x, and BDD sizes as decimal.
   Abc_Print(1, "%d:", root_id);
-  for (unsigned leaf_index = 0; leaf_index < cut.size; ++leaf_index) {
-    Abc_Print(1, " %d", cut.leaves[leaf_index]);
+  for (int leaf : cut) {
+    Abc_Print(1, " %d", leaf);
   }
   if (output == CutOutput::BddSize) {
     Abc_Print(1, ": %d\n", bdd_size);
@@ -521,7 +504,7 @@ int RunCutCommand(Abc_Frame_t* frame, int argc, char** argv, CutOutput output) {
       int bdd_size = 0;
 #ifdef ABC_USE_CUDD
       if (output == CutOutput::BddSize) {
-        DdNode* bdd = BuildBdd(manager.Get(), truth, cut.size, 0);
+        DdNode* bdd = BuildBdd(manager.Get(), truth, cut.size(), 0);
         if (!bdd) {
           Abc_Print(-1, "BDD construction failed at node %d.\n", node_id);
           return 1;
@@ -539,6 +522,16 @@ int RunCutCommand(Abc_Frame_t* frame, int argc, char** argv, CutOutput output) {
 }
 
 }  // namespace
+
+bool Lsv_EnumerateCuts(Abc_Ntk_t* network, unsigned cut_limit,
+                       std::vector<std::vector<Lsv_Cut>>& cuts_by_node) {
+  CutEngine engine(network, cut_limit);
+  if (!engine.Enumerate()) {
+    return false;
+  }
+  cuts_by_node = engine.TakeCuts();
+  return true;
+}
 
 // Both commands share cut enumeration and truth-table computation, selecting different output modes.
 int Lsv_CommandCutTt(Abc_Frame_t* frame, int argc, char** argv) {

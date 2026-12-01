@@ -6,11 +6,11 @@
 static int Lsv_CommandPrintNodes(Abc_Frame_t* frame, int argc, char** argv);
 
 // Register commands at ABC startup; the final argument 0 marks them as read-only.
-// lsvCut.cpp implements both Q4 commands; lsv_print_nodes retains node inspection.
 void init(Abc_Frame_t* frame) {
   Cmd_CommandAdd(frame, "LSV", "lsv_print_nodes", Lsv_CommandPrintNodes, 0);
   Cmd_CommandAdd(frame, "LSV", "lsv_cut_tt", Lsv_CommandCutTt, 0);
   Cmd_CommandAdd(frame, "LSV", "lsv_cut_bddsize", Lsv_CommandCutBddSize, 0);
+  Cmd_CommandAdd(frame, "LSV", "lsv_kl_flex", Lsv_CommandKlFlex, 0);
 }
 
 void destroy(Abc_Frame_t* frame) {}
