@@ -272,6 +272,11 @@ int ParseKAndValidate(Abc_Frame_t* pAbc, int argc, char** argv, int* pK,
 
 }  // namespace
 
+void Lsv_EnumerateKFeasibleCuts(Abc_Ntk_t* pNtk, int k,
+                                std::vector<std::vector<std::vector<int>>>& cuts) {
+  cuts = EnumerateCuts(pNtk, k);
+}
+
 int Lsv_CommandCutTt(Abc_Frame_t* pAbc, int argc, char** argv) {
   int k = 0;
   int status = ParseKAndValidate(pAbc, argc, argv, &k, "lsv_cut_tt");
