@@ -1,0 +1,12 @@
+.model fig1
+.inputs a b c
+.outputs z
+.names a c n5
+11 1
+.names b c n6
+11 1
+.names n5 n6 n7
+00 1
+.names n7 z
+0 1
+.end
