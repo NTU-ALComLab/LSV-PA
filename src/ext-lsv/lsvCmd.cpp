@@ -1,6 +1,7 @@
 #include "base/abc/abc.h"
 #include "base/main/main.h"
 #include "base/main/mainInt.h"
+#include "lsvKlFlex.h"
 
 #ifdef ABC_USE_CUDD
 #include "bdd/cudd/cudd.h"
@@ -352,6 +353,7 @@ usage:
 }
 
 void Lsv_Init(Abc_Frame_t* pAbc) {
+  Cmd_CommandAdd(pAbc, "LSV", "lsv_kl_flex", Lsv_CommandKlFlex, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv", Lsv_Command, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_tt", Lsv_CommandCutAlias, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_bddsize", Lsv_CommandCutAlias, 0);
