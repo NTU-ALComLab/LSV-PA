@@ -1,0 +1,289 @@
+# Benchmark "top" written by ABC on Tue Nov  3 22:04:59 2026
+.model top
+.inputs a[0] a[1] a[2] a[3] a[4] a[5] a[6] a[7] a[8] a[9] a[10] a[11] a[12] \
+ a[13] a[14] a[15] a[16] a[17] a[18] a[19] a[20] a[21] a[22] a[23] a[24] \
+ a[25] a[26] a[27] a[28] a[29] a[30] a[31] a[32] a[33] a[34] a[35] a[36] \
+ a[37] a[38] a[39] a[40] a[41] a[42] a[43] a[44] a[45] a[46] a[47] a[48] \
+ a[49] a[50] a[51] a[52] a[53] a[54] a[55] a[56] a[57] a[58] a[59] a[60] \
+ a[61] a[62] a[63]
+.outputs asquared[0] asquared[1] asquared[2] asquared[3] asquared[4] \
+ asquared[5] asquared[6] asquared[7] asquared[8] asquared[9]
+.names a[0] a[1] new_n76
+11 1
+.names a[1] new_n76 asquared[2]
+10 1
+.names a[0] a[2] new_n78
+11 1
+.names new_n76 new_n78 new_n79
+11 1
+.names new_n76 new_n78 new_n80
+00 1
+.names new_n79 new_n80 asquared[3]
+00 1
+.names a[1] a[2] new_n82
+11 1
+.names a[2] new_n82 new_n83
+10 1
+.names a[0] a[3] new_n84
+11 1
+.names new_n83 new_n84 new_n85
+00 1
+.names new_n83 new_n84 new_n86
+11 1
+.names new_n85 new_n86 new_n87
+00 1
+.names new_n79 new_n87 new_n88
+10 1
+.names new_n79 new_n87 new_n89
+01 1
+.names new_n88 new_n89 asquared[4]
+00 0
+.names a[3] a[4] new_n91
+11 1
+.names new_n76 new_n91 new_n92
+11 1
+.names a[1] a[3] new_n93
+11 1
+.names a[0] a[4] new_n94
+11 1
+.names new_n93 new_n94 new_n95
+00 1
+.names new_n92 new_n95 new_n96
+00 1
+.names new_n82 new_n96 new_n97
+00 1
+.names new_n82 new_n96 new_n98
+11 1
+.names new_n97 new_n98 new_n99
+00 1
+.names a[2] a[3] new_n100
+11 1
+.names a[0] new_n100 new_n101
+11 1
+.names new_n99 new_n101 new_n102
+00 1
+.names new_n99 new_n101 new_n103
+11 1
+.names new_n102 new_n103 asquared[5]
+00 1
+.names a[1] a[4] new_n105
+11 1
+.names a[0] a[5] new_n106
+11 1
+.names new_n105 new_n106 new_n107
+00 1
+.names a[4] a[5] new_n108
+11 1
+.names new_n76 new_n108 new_n109
+11 1
+.names new_n107 new_n109 new_n110
+00 1
+.names new_n92 new_n110 new_n111
+11 1
+.names new_n109 new_n111 new_n112
+00 1
+.names new_n107 new_n112 new_n113
+01 1
+.names new_n92 new_n111 new_n114
+10 1
+.names new_n113 new_n114 new_n115
+00 1
+.names a[3] new_n100 new_n116
+10 1
+.names new_n115 new_n116 new_n117
+10 1
+.names new_n115 new_n116 new_n118
+01 1
+.names new_n117 new_n118 new_n119
+00 1
+.names new_n97 new_n101 new_n120
+01 1
+.names new_n98 new_n120 new_n121
+00 1
+.names new_n119 new_n121 new_n122
+01 1
+.names new_n119 new_n121 new_n123
+10 1
+.names new_n122 new_n123 asquared[6]
+00 1
+.names new_n117 new_n121 new_n125
+00 1
+.names new_n118 new_n125 new_n126
+00 1
+.names a[6] new_n101 new_n127
+11 1
+.names a[0] new_n127 new_n128
+10 1
+.names a[6] new_n128 new_n129
+11 1
+.names new_n100 new_n127 new_n130
+10 1
+.names new_n129 new_n130 new_n131
+00 1
+.names new_n82 new_n108 new_n132
+11 1
+.names a[1] a[5] new_n133
+11 1
+.names a[2] a[4] new_n134
+11 1
+.names new_n133 new_n134 new_n135
+00 1
+.names new_n132 new_n135 new_n136
+00 1
+.names new_n131 new_n136 new_n137
+10 1
+.names new_n131 new_n136 new_n138
+01 1
+.names new_n137 new_n138 new_n139
+00 1
+.names new_n112 new_n139 new_n140
+10 1
+.names new_n112 new_n139 new_n141
+01 1
+.names new_n140 new_n141 new_n142
+00 1
+.names new_n126 new_n142 new_n143
+10 1
+.names new_n126 new_n140 new_n144
+00 1
+.names new_n141 new_n144 new_n145
+01 1
+.names new_n143 new_n145 asquared[7]
+00 1
+.names new_n100 new_n108 new_n147
+11 1
+.names a[0] a[7] new_n148
+11 1
+.names new_n91 new_n148 new_n149
+11 1
+.names a[5] a[7] new_n150
+11 1
+.names new_n78 new_n150 new_n151
+11 1
+.names new_n149 new_n151 new_n152
+00 1
+.names new_n147 new_n152 new_n153
+00 1
+.names new_n147 new_n153 new_n154
+00 1
+.names a[2] a[5] new_n155
+11 1
+.names new_n91 new_n155 new_n156
+00 1
+.names new_n154 new_n156 new_n157
+10 1
+.names new_n148 new_n153 new_n158
+10 1
+.names new_n157 new_n158 new_n159
+00 1
+.names new_n127 new_n138 new_n160
+00 1
+.names a[1] a[6] new_n161
+11 1
+.names new_n132 new_n161 new_n162
+10 1
+.names new_n132 new_n162 new_n163
+10 1
+.names a[4] new_n161 new_n164
+00 1
+.names a[4] new_n161 new_n165
+11 1
+.names new_n162 new_n165 new_n166
+00 1
+.names new_n164 new_n166 new_n167
+01 1
+.names new_n163 new_n167 new_n168
+00 1
+.names new_n160 new_n168 new_n169
+00 1
+.names new_n160 new_n167 new_n170
+10 1
+.names new_n163 new_n170 new_n171
+01 1
+.names new_n169 new_n171 new_n172
+00 1
+.names new_n159 new_n172 new_n173
+10 1
+.names new_n159 new_n172 new_n174
+01 1
+.names new_n173 new_n174 new_n175
+00 1
+.names new_n141 new_n144 new_n176
+00 1
+.names new_n175 new_n176 new_n177
+01 1
+.names new_n175 new_n176 new_n178
+10 1
+.names new_n177 new_n178 asquared[8]
+00 1
+.names new_n162 new_n169 new_n180
+00 1
+.names a[1] a[7] new_n181
+11 1
+.names a[3] a[5] new_n182
+11 1
+.names new_n181 new_n182 new_n183
+11 1
+.names new_n181 new_n183 new_n184
+10 1
+.names new_n182 new_n183 new_n185
+10 1
+.names new_n184 new_n185 new_n186
+00 1
+.names new_n154 new_n186 new_n187
+00 1
+.names new_n154 new_n187 new_n188
+00 1
+.names new_n186 new_n187 new_n189
+00 1
+.names new_n188 new_n189 new_n190
+00 1
+.names a[0] a[8] new_n191
+11 1
+.names a[2] a[6] new_n192
+11 1
+.names new_n191 new_n192 new_n193
+00 1
+.names a[6] a[8] new_n194
+11 1
+.names new_n78 new_n194 new_n195
+11 1
+.names new_n193 new_n195 new_n196
+00 1
+.names new_n165 new_n196 new_n197
+11 1
+.names new_n195 new_n197 new_n198
+00 1
+.names new_n193 new_n198 new_n199
+01 1
+.names new_n165 new_n197 new_n200
+10 1
+.names new_n199 new_n200 new_n201
+00 1
+.names new_n190 new_n201 new_n202
+00 1
+.names new_n190 new_n201 new_n203
+11 1
+.names new_n202 new_n203 new_n204
+00 1
+.names new_n180 new_n204 new_n205
+10 1
+.names new_n180 new_n204 new_n206
+01 1
+.names new_n205 new_n206 new_n207
+00 1
+.names new_n173 new_n176 new_n208
+00 1
+.names new_n174 new_n208 new_n209
+00 1
+.names new_n207 new_n209 new_n210
+01 1
+.names new_n207 new_n209 new_n211
+10 1
+.names new_n210 new_n211 asquared[9]
+00 1
+.names asquared[1]
+ 0
+.names a[0] asquared[0]
+1 1
+.end

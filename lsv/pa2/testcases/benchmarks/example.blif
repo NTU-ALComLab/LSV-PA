@@ -1,0 +1,10 @@
+.model example
+.inputs a b c
+.outputs z
+.names a c n1
+11 1
+.names b c n2
+11 1
+.names n1 n2 z
+00 0
+.end

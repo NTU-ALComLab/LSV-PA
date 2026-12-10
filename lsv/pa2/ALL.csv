@@ -1,0 +1,71 @@
+Student,Points (/100 + 30 bonus),Compile (/40),lsv_kl_flex defined (/40),Regular (/20),Bonus (/30),Regular AC,Bonus AC,Commit,Notes
+B12202009,0,0,0,0,0,0/10,0/5,599eded31f,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+B14901091,100,40,40,20,0,10/10,0/5,e5c3b135a2,
+B13901126,0,0,0,0,0,0/10,0/5,796355f615,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+B11901064,0,0,0,0,0,0/10,0/5,0c15d3cc84,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+B11901079,122,40,40,20,22,10/10,4/5,4e00a48a3d,
+B11901098,122,40,40,20,22,10/10,4/5,32a5ecd696,
+B11901148,0,0,0,0,0,0/10,0/5,21c3de5d20,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+B12502134,0,0,0,0,0,0/10,0/5,53d3466d90,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+B12901004,122,40,40,20,22,10/10,4/5,aafbbb7116,
+B12901020,130,40,40,20,30,10/10,5/5,6a77b6347a,
+B12901021,100,40,40,20,0,10/10,0/5,b6f4076b06,
+B12901079,100,40,40,20,0,10/10,0/5,0174114f04,
+B12901175,0,0,0,0,0,0/10,0/5,376b379ecb,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+B12901189,122,40,40,20,22,10/10,4/5,a65e6396ee,
+T15902128,96,40,40,16,0,8/10,0/5,232b8bf74a,built with standard headers force-included (missing #include; compiles on macOS); no deduction
+A15921201,100,40,40,20,0,10/10,0/5,6762d20444,
+R15921041,130,40,40,20,30,10/10,5/5,92494644b6,
+R15921045,115,40,40,20,15,10/10,3/5,627fd33202,
+R15921053,0,0,0,0,0,0/10,0/5,2c17738e30,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15921058,100,40,40,20,0,10/10,0/5,e7fe566cfc,
+R15921063,116,40,40,20,16,10/10,3/5,7b13db623f,
+R15921066,122,40,40,20,22,10/10,4/5,7cc87909cb,
+R15921067,0,0,0,0,0,0/10,0/5,8d3fb88b5d,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15921090,122,40,40,20,22,10/10,4/5,5594c112d3,
+R15921092,130,40,40,20,30,10/10,5/5,f83e87e5e7,
+R15921096,100,40,40,20,0,10/10,0/5,134b82b3f9,
+R14921007,130,40,40,20,30,10/10,5/5,9e8071f897,
+R14921087,122,40,40,20,22,10/10,4/5,01432396de,
+R14921103,0,0,0,0,0,0/10,0/5,fcba0677dd,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15921A13,0,0,0,0,0,0/10,0/5,86d0c4cc76,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15922116,0,0,0,0,0,0/10,0/5,49c2e4cf02,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R14922081,104,40,40,20,4,10/10,1/5,fd442d2319,
+R13922A13,0,0,0,0,0,0/10,0/5,82262d4dcf,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15942145,0,0,0,0,0,0/10,0/5,f25021fb6c,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R14943186,130,40,40,20,30,10/10,5/5,200dc98932,
+R15943007,0,0,0,0,0,0/10,0/5,b5967ad6d6,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15943022,0,0,0,0,0,0/10,0/5,958bd30660,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15943059,130,40,40,20,30,10/10,5/5,ce37a40af8,
+R15943060,115,40,40,20,15,10/10,3/5,41473c4872,
+R15943064,115,40,40,20,15,10/10,3/5,4b424e2cfb,
+R15943065,122,40,40,20,22,10/10,4/5,d7246c954c,
+R15943067,130,40,40,20,30,10/10,5/5,672d9bbd96,
+R15943069,92,40,40,12,0,6/10,0/5,5973acc21b,
+R15943070,116,40,40,20,16,10/10,3/5,6d96b7d362,
+R15943071,130,40,40,20,30,10/10,5/5,7365ef4633,
+R15943076,122,40,40,20,22,10/10,4/5,47be71218e,
+R15943078,116,40,40,20,16,10/10,3/5,14b63b99d4,
+R15943080,104,40,40,20,4,10/10,1/5,81d0204ab1,
+R15943081,122,40,40,20,22,10/10,4/5,ed6c9eb2b7,
+R15943082,0,0,0,0,0,0/10,0/5,13b4f5eb62,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15943083,122,40,40,20,22,10/10,4/5,c7ab499e17,
+R15943122,0,0,0,0,0,0/10,0/5,9462955581,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15943142,0,0,0,0,0,0/10,0/5,294ea47c0f,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15943143,130,40,40,20,30,10/10,5/5,1861e7f779,
+R15943146,104,40,40,20,4,10/10,1/5,f1d43e3724,
+R15943151,122,40,40,20,22,10/10,4/5,9ec4433d57,
+R15943178,109,40,40,20,9,10/10,2/5,85c7e9f4a3,
+R14943015,0,0,0,0,0,0/10,0/5,33cb29793d,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R14943141,130,40,40,20,30,10/10,5/5,b48be6a371,
+R14943151,130,40,40,20,30,10/10,5/5,880b63dcb7,
+R15945014,0,0,0,0,0,0/10,0/5,88742b8039,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15945021,0,0,0,0,0,0/10,0/5,6e6120587f,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+D14948002,116,40,40,20,16,10/10,3/5,2978264520,built with standard headers force-included (missing #include; compiles on macOS); no deduction
+R13B42009,0,0,0,0,0,0/10,0/5,98bdebd68f,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R14K41035,0,0,0,0,0,0/10,0/5,3f9cedd5fa,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R14K41044,130,40,40,20,30,10/10,5/5,01a91a8740,
+R15K41021,122,40,40,20,22,10/10,4/5,51a2770127,
+B13901075,0,0,0,0,0,0/10,0/5,96ede175a3,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+B11611010,0,0,0,0,0,0/10,0/5,c7a4ae23d7,no PA2 submission (src/ext-lsv unchanged since PA1 grading)
+R15921A17,0,0,0,0,0,0/10,0/5,7a34997a6e,no PA2 submission (src/ext-lsv unchanged since PA1 grading)

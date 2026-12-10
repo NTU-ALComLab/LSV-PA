@@ -1,0 +1,16 @@
+Case,Benchmark,k,l,Category,Points,Command,Golden
+R01,benchmarks/example.blif,3,2,Regular,2,read benchmarks/example.blif; strash; lsv_kl_flex 3 2,golden/R01.txt
+R02,benchmarks/mem_ctrl.blif,4,4,Regular,2,read benchmarks/mem_ctrl.blif; strash; lsv_kl_flex 4 4,golden/R02.txt
+R04,benchmarks/router.blif,4,2,Regular,2,read benchmarks/router.blif; strash; lsv_kl_flex 4 2,golden/R04.txt
+R10,benchmarks/int2float.blif,6,1,Regular,2,read benchmarks/int2float.blif; strash; lsv_kl_flex 6 1,golden/R10.txt
+R13,benchmarks/adder.blif,5,2,Regular,2,read benchmarks/adder.blif; strash; lsv_kl_flex 5 2,golden/R13.txt
+R16,benchmarks/square_o12.blif,4,2,Regular,2,read benchmarks/square_o12.blif; strash; lsv_kl_flex 4 2,golden/R16.txt
+R19,benchmarks/square_o16.blif,4,2,Regular,2,read benchmarks/square_o16.blif; strash; lsv_kl_flex 4 2,golden/R19.txt
+R20,benchmarks/router.blif,4,3,Regular,2,read benchmarks/router.blif; strash; lsv_kl_flex 4 3,golden/R20.txt
+R21,benchmarks/adder.blif,6,2,Regular,2,read benchmarks/adder.blif; strash; lsv_kl_flex 6 2,golden/R21.txt
+R26,benchmarks/square_o10.blif,6,2,Regular,2,read benchmarks/square_o10.blif; strash; lsv_kl_flex 6 2,golden/R26.txt
+B1,benchmarks/square_o16.blif,6,3,Bonus,4,read benchmarks/square_o16.blif; strash; lsv_kl_flex 6 3,golden/B1.txt
+B2,benchmarks/square_o48.blif,4,3,Bonus,5,read benchmarks/square_o48.blif; strash; lsv_kl_flex 4 3,golden/B2.txt
+B3,benchmarks/square.blif,6,2,Bonus,6,read benchmarks/square.blif; strash; lsv_kl_flex 6 2,golden/B3.txt
+B4,benchmarks/square_o64.blif,4,3,Bonus,7,read benchmarks/square_o64.blif; strash; lsv_kl_flex 4 3,golden/B4.txt
+B5,benchmarks/square_o80.blif,4,3,Bonus,8,read benchmarks/square_o80.blif; strash; lsv_kl_flex 4 3,golden/B5.txt
