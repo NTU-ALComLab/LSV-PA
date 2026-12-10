@@ -1,0 +1,17 @@
+Case,Benchmark,k,l,Category,Points,Result,Time (s),Reason
+R01,example,3,2,Regular,2,Pass,0.02,
+R02,mem_ctrl,4,4,Regular,2,Pass,0.06,
+R04,router,4,2,Regular,2,Pass,0.12,
+R10,int2float,6,1,Regular,2,Pass,0.02,
+R13,adder,5,2,Regular,2,Pass,0.07,
+R16,square_o12,4,2,Regular,2,Pass,0.07,
+R19,square_o16,4,2,Regular,2,Pass,0.21,
+R20,router,4,3,Regular,2,Pass,0.40,
+R21,adder,6,2,Regular,2,Pass,0.18,
+R26,square_o10,6,2,Regular,2,Pass,1.45,
+B1,square_o16,6,3,Bonus,4,Timeout,600.00,timeout (600 s)
+B2,square_o48,4,3,Bonus,5,Timeout,600.00,timeout (600 s)
+B3,square,6,2,Bonus,6,Timeout,600.00,timeout (600 s)
+B4,square_o64,4,3,Bonus,7,Timeout,600.00,timeout (600 s)
+B5,square_o80,4,3,Bonus,8,Timeout,600.00,timeout (600 s)
+Score,,,,,,100,,compile 40/40 + lsv_kl_flex defined 40/40 + regular 20/20 (10/10 AC) + bonus 0/30 (0/5 AC)
