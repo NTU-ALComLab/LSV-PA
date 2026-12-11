@@ -16,12 +16,14 @@ typedef std::vector<Lsv_Cut_t> Lsv_CutSet_t;
 static int Lsv_CommandPrintNodes(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutTt(Abc_Frame_t* pAbc, int argc, char** argv);
 static int Lsv_CommandCutBdd(Abc_Frame_t* pAbc, int argc, char** argv);
+int Lsv_CommandKlFlex(Abc_Frame_t* pAbc, int argc, char** argv);   // PA2 (lsvKlFlex.cpp)
 
 // ==================== 以下為助教原始架構 (請勿更動) ====================
 void init(Abc_Frame_t* pAbc) {
   Cmd_CommandAdd(pAbc, "LSV", "lsv_print_nodes", Lsv_CommandPrintNodes, 0);
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_tt", Lsv_CommandCutTt, 0); 
   Cmd_CommandAdd(pAbc, "LSV", "lsv_cut_bddsize", Lsv_CommandCutBdd, 0);
+  Cmd_CommandAdd(pAbc, "LSV", "lsv_kl_flex", Lsv_CommandKlFlex, 0);
 }
 
 void destroy(Abc_Frame_t* pAbc) {}
@@ -101,7 +103,7 @@ uint64_t computeTruthTable_rec(Abc_Obj_t * pObj, const Lsv_Cut_t& cut,
     // 1. 檢查是否已經抵達 Cut 的邊界 (Cut 內的節點即為輸入變數)
     for (size_t i = 0; i < cut.size(); ++i) {
         if (Abc_ObjId(pObj) == cut[i]) {
-            return masks[i]; // 回傳對應的魔法遮罩
+            return masks[cut.size() - 1 - i]; // cut 中第一個節點是 MSB（最高位變數）
         }
     }
     
